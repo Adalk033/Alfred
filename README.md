@@ -2,7 +2,7 @@
 
 Alfred is a local AI assistant for Windows. It combines a native C++20 backend with a WinUI 3 desktop interface and runs GGUF language models directly through llama.cpp. Inference, conversations, and document processing stay on the device; Alfred does not require Ollama, Python, a cloud LLM API, or an MCP server.
 
-> Current project version: **v0.3.0 (beta)**. The official desktop distribution targets Windows x64.
+> Current project version: **v0.4.0 (beta)**. The official desktop distribution targets Windows x64.
 
 ## Highlights
 
@@ -25,7 +25,7 @@ The application needs internet access only when you choose to search for or down
 
 ### MCP removal
 
-Alfred v0.3.0 has no MCP server, MCP configuration page, or MCP runtime dependency. The VS Code agent protocol is independent from MCP: Alfred emits structured tool requests, while the extension executes approved workspace operations locally. A legacy `%APPDATA%\Alfred\mcp_servers.json` left by an older build is ignored. It is not removed automatically, so it can be deleted manually after confirming that no older Alfred installation still needs it.
+Alfred v0.4.0 has no MCP server, MCP configuration page, or MCP runtime dependency. The VS Code agent protocol is independent from MCP: Alfred emits structured tool requests, while the extension executes approved workspace operations locally. A legacy `%APPDATA%\Alfred\mcp_servers.json` left by an older build is ignored. It is not removed automatically, so it can be deleted manually after confirming that no older Alfred installation still needs it.
 
 ## End-user requirements
 
@@ -112,9 +112,9 @@ The release workflows in `.github/workflows/` build the same frontend configurat
 | Package | Target | Validate on hardware |
 | --- | --- | --- |
 | CPU | Windows x64, AVX2 | Install or extract, launch and generate a response locally. |
-| CUDA | Turing `sm_75`, Ampere `sm_86`, Ada `sm_89`, and Blackwell RTX `sm_120` | Launch the packaged backend and generate a response on each GPU family. Confirm that it used CUDA and record the driver and model. |
+| CUDA | Turing `sm_75`, Ampere `sm_86`, Ada `sm_89`, and Blackwell RTX `sm_120a` | Launch the packaged backend and generate a response on each GPU family. Confirm that it used CUDA and record the driver and model. |
 
-The CUDA workflow checks the packaged executable for the target architectures. To validate real inference on one of those GPUs, run `tests/smoke_backend.ps1 -BackendExe <path> -ModelFile <gguf> -RequireGpu`. The test uses an isolated profile, requires a completed response and checks for CUDA allocations in the engine log. Omit `-RequireGpu` to test CPU inference. [NVIDIA CUDA compute capabilities](https://developer.nvidia.com/cuda/gpus).
+GGML maps the CMake target `120` to `120a`. The CUDA workflow checks the executable for `sm_120a` and the other target architectures before packaging. To validate real inference on one of those GPUs, run `tests/smoke_backend.ps1 -BackendExe <path> -ModelFile <gguf> -RequireGpu`. The test uses an isolated profile, requires a completed response and checks for CUDA allocations in the engine log. Omit `-RequireGpu` to test CPU inference. [NVIDIA CUDA compute capabilities](https://developer.nvidia.com/cuda/gpus).
 
 ### Release checklist
 
