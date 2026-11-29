@@ -3,6 +3,7 @@ using Alfred.UI.Services;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using Windows.System;
@@ -200,6 +201,27 @@ public sealed partial class ModelsPage : Page
         FileResultsHeader.Text = $"Archivos en {repoId}:";
         FileListView.ItemsSource = files;
         FileResultsPanel.Visibility = Visibility.Visible;
+    }
+
+    private void OnFileRowPointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        if (e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse)
+            SetFileRowHighlight((FrameworkElement)sender, true);
+    }
+
+    private void OnFileRowPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse)
+            SetFileRowHighlight((FrameworkElement)sender, false);
+    }
+
+    private void OnFileRowDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs e) =>
+        SetFileRowHighlight(sender, false);
+
+    private static void SetFileRowHighlight(FrameworkElement row, bool visible)
+    {
+        if (row.FindName("FileRowHighlight") is Border highlight)
+            highlight.Opacity = visible ? 1 : 0;
     }
 
     // ========================================================================

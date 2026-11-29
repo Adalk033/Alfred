@@ -65,6 +65,27 @@
             <Border Grid.Row="2" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                     CornerRadius="8" Padding="16,12" Margin="0,0,0,20">
                 <StackPanel Spacing="10">
+                    <StackPanel.Resources>
+                        <ResourceDictionary>
+                            <ResourceDictionary.ThemeDictionaries>
+                                <ResourceDictionary x:Key="Dark">
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#363C53" />
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#454F70" />
+                                    <SolidColorBrush x:Key="ModelFileHoverFill" Color="#363C53" />
+                                </ResourceDictionary>
+                                <ResourceDictionary x:Key="Light">
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#E4EAFA" />
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#D7E1FB" />
+                                    <SolidColorBrush x:Key="ModelFileHoverFill" Color="#E4EAFA" />
+                                </ResourceDictionary>
+                                <ResourceDictionary x:Key="HighContrast">
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
+                                    <SolidColorBrush x:Key="ModelFileHoverFill" Color="Transparent" />
+                                </ResourceDictionary>
+                            </ResourceDictionary.ThemeDictionaries>
+                        </ResourceDictionary>
+                    </StackPanel.Resources>
                     <TextBlock Text="Elige cómo configurar Alfred" FontWeight="SemiBold" FontSize="16" />
                     <TextBlock Text="Puedes importar un GGUF de tu equipo o elegir una de estas opciones. Verás los detalles antes de descargar." TextWrapping="Wrap" />
                     <Button Content="Importar modelo local" Click="OnImportGgufFile" />
@@ -118,37 +139,54 @@
                         <TextBlock x:Name="FileResultsHeader" Text="Archivos disponibles:"
                                    FontSize="12" FontWeight="SemiBold" Margin="0,4,0,0" />
                         <ListView x:Name="FileListView" SelectionMode="None" MaxHeight="350">
+                            <ListView.ItemContainerStyle>
+                                <Style TargetType="ListViewItem">
+                                    <Setter Property="Padding" Value="0" />
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                    <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                                </Style>
+                            </ListView.ItemContainerStyle>
                             <ListView.ItemTemplate>
                                 <DataTemplate>
-                                    <Grid Padding="8,6" ColumnSpacing="10">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
+                                    <Grid Background="Transparent"
+                                          PointerEntered="OnFileRowPointerEntered" PointerExited="OnFileRowPointerExited"
+                                          DataContextChanged="OnFileRowDataContextChanged">
+                                        <Border x:Name="FileRowHighlight" CornerRadius="4" Opacity="0"
+                                                Background="{ThemeResource ModelFileHoverFill}"
+                                                BorderBrush="{ThemeResource AlfredAccent}" BorderThickness="1"
+                                                IsHitTestVisible="False" />
+                                        <Grid Padding="8,6" ColumnSpacing="10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
 
-                                        <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding FileName}"
-                                                       FontSize="{Binding SmallFontSize, Source={StaticResource Prefs}}"
-                                                       FontWeight="SemiBold" />
-                                            <TextBlock Text="{Binding Quantization}"
-                                                       FontSize="{Binding TinyFontSize, Source={StaticResource Prefs}}"
-                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                        </StackPanel>
+                                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding FileName}"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           ToolTipService.ToolTip="{Binding FileName}"
+                                                           FontSize="{Binding SmallFontSize, Source={StaticResource Prefs}}"
+                                                           FontWeight="SemiBold" />
+                                                <TextBlock Text="{Binding Quantization}"
+                                                           FontSize="{Binding TinyFontSize, Source={StaticResource Prefs}}"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            </StackPanel>
 
-                                        <TextBlock Grid.Column="1" VerticalAlignment="Center"
-                                                   FontSize="{Binding CaptionFontSize, Source={StaticResource Prefs}}"
-                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}">
-                                            <Run Text="{Binding SizeGb}" />
-                                            <Run Text=" GB" />
-                                        </TextBlock>
+                                            <TextBlock Grid.Column="1" VerticalAlignment="Center"
+                                                       FontSize="{Binding CaptionFontSize, Source={StaticResource Prefs}}"
+                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                                                <Run Text="{Binding SizeGb}" />
+                                                <Run Text=" GB" />
+                                            </TextBlock>
 
-                                        <Button Grid.Column="2" Content="Descargar"
-                                                AutomationProperties.HelpText="{Binding FileName}"
-                                                Click="OnDownloadGgufFile"
-                                                Tag="{Binding}"
-                                                Padding="10,4" VerticalAlignment="Center" />
+                                            <Button Grid.Column="2" Content="Descargar"
+                                                    AutomationProperties.HelpText="{Binding FileName}"
+                                                    ToolTipService.ToolTip="{Binding FileName}"
+                                                    Click="OnDownloadGgufFile"
+                                                    Tag="{Binding}"
+                                                    Padding="10,4" VerticalAlignment="Center" />
+                                        </Grid>
                                     </Grid>
                                 </DataTemplate>
                             </ListView.ItemTemplate>
