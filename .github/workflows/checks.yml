@@ -1,0 +1,90 @@
+name: Validate Alfred
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend CPU / OpenSSL ${{ matrix.encryption }}
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        encryption: ['on', 'off']
+    env:
+      ALFRED_TEST_ENCRYPTION: ${{ matrix.encryption }}
+    steps:
+      - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
+
+      - name: Configure and build CPU
+        shell: pwsh
+        run: |
+          $options = @('-DALFRED_CUDA=OFF', '-DALFRED_BUILD_TESTS=ON')
+          if ($env:ALFRED_TEST_ENCRYPTION -eq 'off') {
+            $options += '-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON'
+          } else {
+            $openssl = @("$env:ProgramFiles\OpenSSL-Win64", "$env:ProgramFiles\OpenSSL", 'C:\OpenSSL-Win64') |
+              Where-Object { Test-Path (Join-Path $_ 'include\openssl\ssl.h') } |
+              Select-Object -First 1
+            if ($openssl) {
+              $options += "-DOPENSSL_ROOT_DIR=$openssl"
+              Join-Path $openssl 'bin' >> $env:GITHUB_PATH
+            }
+          }
+          cmake -S . -B build-ci @options
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-ci --config Release --parallel
+
+      - name: Run native tests
+        run: ctest --test-dir build-ci -C Release --output-on-failure --no-tests=error
+
+      - name: Verify startup, streaming and persistence
+        shell: pwsh
+        run: |
+          $expect = $env:ALFRED_TEST_ENCRYPTION -eq 'on'
+          ./tests/smoke_backend.ps1 -BackendExe ./build-ci/Release/alfred.exe -ExpectEncryption $expect
+
+      - name: Verify SQLite backup and restore
+        shell: pwsh
+        run: ./tests/smoke_backup.ps1 -BackendExe ./build-ci/Release/alfred.exe
+
+      - name: Verify first response with a pinned GGUF fixture
+        if: matrix.encryption == 'off'
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'stories260K-f32.gguf'
+          $uri = 'https://huggingface.co/ggml-org/test-model-stories260K/resolve/479896ec924af6d40fd419ab8f4d1eb2101de00d/stories260K-f32.gguf'
+          Invoke-WebRequest $uri -OutFile $fixture -TimeoutSec 60
+          $hash = (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash
+          if ($hash -ne '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d') {
+            throw 'GGUF fixture checksum mismatch'
+          }
+          ./tests/smoke_backend.ps1 -BackendExe ./build-ci/Release/alfred.exe -ModelFile $fixture -ExpectEncryption $false
+
+  frontend:
+    name: WinUI self-contained x64
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
+      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7
+        with:
+          dotnet-version: '9.0.x'
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57
+      - name: Restore and build
+        shell: pwsh
+        run: |
+          $project = 'ui/Alfred.UI/Alfred.UI.csproj'
+          dotnet workload restore $project
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          msbuild $project /restore /m /verbosity:minimal /p:Configuration=Release /p:Platform=x64 `
+            /p:RuntimeIdentifier=win-x64 /p:SelfContained=true /p:WindowsAppSDKSelfContained=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path 'ui/Alfred.UI/bin/x64/Release/net9.0-windows10.0.19041.0/win-x64/Alfred.UI.exe')) {
+            throw 'Missing WinUI executable'
+          }
