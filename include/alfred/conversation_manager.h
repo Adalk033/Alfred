@@ -27,20 +27,23 @@ public:
     std::optional<ConversationThread> get_conversation(const std::string& id);
 
     // Listar conversaciones
-    std::vector<ConversationThread> list_conversations(int limit = 50, int offset = 0);
+    std::vector<ConversationThread> list_conversations(int limit = 50, int offset = 0,
+                                                        const std::string& title_query = "");
 
     // Agregar mensaje a conversacion
-    void add_message(const std::string& conversation_id,
+    int64_t add_message(const std::string& conversation_id,
                      const std::string& role,
                      const std::string& content,
-                     const std::string& metadata = "");
+                     const std::string& metadata = "",
+                     std::optional<int64_t> expected_revision = std::nullopt,
+                     const std::string& attachment_names_json = "[]");
 
     // Obtener historial de conversacion (ultimos N mensajes)
     std::vector<ConversationMessage> get_history(const std::string& conversation_id,
                                                   int max_messages = 50);
 
     // Actualizar titulo
-    void update_title(const std::string& id, const std::string& title);
+    bool update_title(const std::string& id, const std::string& title);
 
     // Limpiar mensajes de una conversacion
     void clear_messages(const std::string& id);

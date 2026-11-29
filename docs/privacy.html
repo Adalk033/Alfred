@@ -126,16 +126,24 @@
                             descarga un modelo</li>
                     </ul>
 
+                    <h3>Adjuntos y límites</h3>
+                    <p>Se admiten hasta cinco archivos de texto o PDF con texto extraíble, con un máximo de 25 MiB
+                        por archivo fuente y 40 MiB de texto UTF-8 en conjunto, sujetos al contexto del modelo.
+                        Los PDF escaneados sin texto requieren OCR previo; los documentos Office deben exportarse
+                        a texto o a PDF con texto antes de adjuntarlos.</p>
+
                     <h3>Encriptación de Datos</h3>
                     <p>
                         El cifrado AES-256-GCM es opcional, está desactivado por defecto y requiere que el backend se
                         haya compilado con OpenSSL:
                     </p>
                     <ul>
-                        <li>Al activarlo, cifra escrituras nuevas de mensajes, valores de memoria y determinados campos
-                            de perfil; no cifra retroactivamente datos existentes</li>
-                        <li>La clave aleatoria se almacena en
+                        <li>Al activarlo, cifra escrituras nuevas de mensajes y sus nombres de adjuntos guardados, valores
+                            de memoria y determinados campos de perfil. Los datos existentes conservan su formato.</li>
+                        <li>La clave se conserva en
                             <code>%APPDATA%\Alfred\data\secret.key</code></li>
+                        <li>Si falta la clave original y la protección está activa, Alfred avisa y bloquea las escrituras
+                            que requieren cifrado</li>
                         <li>No cifra modelos GGUF, logs, preferencias de UI ni todos los metadatos de SQLite</li>
                         <li>Quien obtenga la base de datos y la clave local puede descifrar los valores protegidos</li>
                     </ul>
@@ -153,14 +161,17 @@
                             localmente</li>
                         <li><strong>Memoria y configuración:</strong> ajustes de modelo, perfil y aplicación en SQLite
                         </li>
-                        <li><strong>Documentos:</strong> rutas y metadatos de documentos cuando se usan esas funciones;
-                            el texto extraído de un adjunto se procesa como contexto local</li>
+                        <li><strong>Adjuntos:</strong> el texto aceptado se procesa localmente para el turno actual. Por
+                            defecto, el historial guarda la pregunta. Si eliges recordar los nombres, también guarda los
+                            nombres de archivo. Las respuestas guardadas pueden citar partes del texto. Las referencias
+                            que abres desde el chat están disponibles mientras usas ese turno. Vuelve a adjuntar un
+                            archivo para consultar de nuevo su texto.</li>
                         <li><strong>Caché temporal:</strong> determinadas consultas sin conversación pueden mantenerse
                             en memoria hasta que termina el backend</li>
                         <li><strong>Configuración de usuario:</strong> Preferencias y ajustes de la aplicación</li>
-                        <li><strong>Logs locales:</strong> registros de diagnóstico. El backend puede incluir los
-                            primeros 80 caracteres de un prompt; el log de fallos de UI puede incluir mensajes y stack
-                            traces</li>
+                        <li><strong>Logs locales:</strong> los registros actuales de consultas guardan información
+                            operativa. Los logs de versiones anteriores pueden contener fragmentos de prompts. Los
+                            registros de fallos de interfaz pueden incluir mensajes y trazas de pila.</li>
                     </ul>
                     <p>
                         Ubicaciones de almacenamiento:
@@ -181,8 +192,8 @@
                     <ul>
                         <li><strong>Buscas modelos:</strong> el texto de búsqueda se envía a la API pública de Hugging
                             Face</li>
-                        <li><strong>Descargas un modelo:</strong> el archivo GGUF se obtiene directamente de
-                            <code>huggingface.co</code></li>
+                        <li><strong>Eliges descargar una opción:</strong> Alfred consulta sus metadatos y obtiene el
+                            archivo GGUF desde Hugging Face. Enumerar las opciones iniciales no inicia la descarga.</li>
                     </ul>
                     <p>
                         Hugging Face recibe la consulta y los metadatos normales de red, como la dirección IP, bajo sus
@@ -218,8 +229,8 @@
                         <li>APIs de IA de terceros para generar respuestas</li>
                     </ul>
                     <p>
-                        <strong>Hugging Face:</strong> La búsqueda y descarga de modelos es una integración directa y
-                        opcional. También puedes copiar un GGUF local en
+                        <strong>Hugging Face:</strong> La búsqueda, consulta y descarga de modelos es una integración
+                        opcional iniciada por el usuario. También puedes importar un GGUF local o copiarlo en
                         <code>%APPDATA%\Alfred\models\</code> y evitar esas solicitudes desde la aplicación. Los enlaces
                         externos que abras en el navegador quedan sujetos a las políticas del sitio correspondiente.
                     </p>

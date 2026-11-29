@@ -18,17 +18,81 @@
 #include "alfred/logger.h"
 #include "alfred/gpu_manager.h"
 #include "alfred/db_manager.h"
+#include "alfred/database_backup.h"
 #include "alfred/encryption.h"
 #include "alfred/alfred_core.h"
 #include "alfred/http_server.h"
 #include "alfred/pdf_extractor.h"
 
+#include <filesystem>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <csignal>
 #include <chrono>
 #include <memory>
+#include <stdexcept>
 #include <thread>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+class ProfileLock {
+public:
+    ProfileLock(const std::filesystem::path& file, bool exclusive) {
+#ifdef _WIN32
+        handle_ = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) throw std::runtime_error("No se pudo abrir el bloqueo del perfil");
+        OVERLAPPED range{};
+        const DWORD flags = LOCKFILE_FAIL_IMMEDIATELY | (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+        if (!LockFileEx(handle_, flags, 0, 1, 0, &range)) {
+            CloseHandle(handle_);
+            throw std::runtime_error("El perfil esta ocupado o no se pudo bloquear");
+        }
+#else
+        fd_ = open(file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ < 0) throw std::runtime_error("No se pudo abrir el bloqueo del perfil");
+        if (flock(fd_, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) {
+            close(fd_);
+            throw std::runtime_error("El perfil esta ocupado o no se pudo bloquear");
+        }
+#endif
+    }
+
+    ProfileLock(const ProfileLock&) = delete;
+    ProfileLock& operator=(const ProfileLock&) = delete;
+
+    ~ProfileLock() {
+#ifdef _WIN32
+        CloseHandle(handle_);
+#else
+        close(fd_);
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
+
+enum class Maintenance { none, backup, restore };
+
+} // namespace
 
 // Servidor global para manejo de senales
 static std::unique_ptr<alfred::HttpServer> g_server;
@@ -57,6 +121,9 @@ int main(int argc, char* argv[]) {
     std::string host = "127.0.0.1";
     int port = 8000;
     bool verbose = false;
+    Maintenance maintenance = Maintenance::none;
+    std::filesystem::path maintenance_file;
+    bool confirm_restore = false;
 
     std::string auth_token;
 
@@ -66,12 +133,23 @@ int main(int argc, char* argv[]) {
         std::cout << "  --port, -p <port>    Puerto (default: 8000)\n";
         std::cout << "  --auth-token <hex>   Token requerido en la cabecera X-Alfred-Token\n";
         std::cout << "  --verbose, -v        Modo verboso\n";
+        std::cout << "  --backup-db <file>   Guardar copia SQLite del perfil\n";
+        std::cout << "  --restore-db <file> --confirm-restore   Restaurar con Alfred cerrado\n";
         std::cout << "  --help, -h           Mostrar ayuda\n";
     };
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--host" && i + 1 < argc) {
+        if (arg == "--backup-db" || arg == "--restore-db") {
+            if (maintenance != Maintenance::none || i + 1 >= argc || std::string_view(argv[i + 1]).starts_with("--")) {
+                std::cerr << "[ERROR] Especifica una operacion de base de datos y su archivo.\n";
+                return 1;
+            }
+            maintenance = arg == "--backup-db" ? Maintenance::backup : Maintenance::restore;
+            maintenance_file = argv[++i];
+        } else if (arg == "--confirm-restore") {
+            confirm_restore = true;
+        } else if (arg == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if ((arg == "--port" || arg == "-p") && i + 1 < argc) {
             try {
@@ -90,11 +168,35 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    print_banner();
+    if (confirm_restore != (maintenance == Maintenance::restore)) {
+        std::cerr << "[ERROR] La restauracion requiere --restore-db <file> --confirm-restore.\n";
+        return 1;
+    }
+
+    if (maintenance == Maintenance::none) print_banner();
 
     // 1. Inicializar rutas
-    std::cout << "[1/5] Inicializando rutas...\n";
-    alfred::init_paths();
+    if (maintenance == Maintenance::none) std::cout << "[1/5] Inicializando rutas...\n";
+    std::unique_ptr<ProfileLock> profile_lock;
+    try {
+        alfred::init_paths();
+        const auto database = alfred::get_db_path();
+        profile_lock = std::make_unique<ProfileLock>(database.parent_path() / "profile.lock",
+                                                     maintenance == Maintenance::restore);
+        if (maintenance == Maintenance::backup) {
+            alfred::backup_profile_database(database, maintenance_file);
+            std::cout << "Copia SQLite guardada.\n";
+            return 0;
+        }
+        if (maintenance == Maintenance::restore) {
+            alfred::restore_profile_database(maintenance_file, database, alfred::get_encryption_key_path());
+            std::cout << "Base de datos restaurada.\n";
+            return 0;
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "[ERROR] " << error.what() << "\n";
+        return 1;
+    }
     auto& cfg = alfred::get_config();
 
     // El CLI es la unica fuente de verdad para host/port: sincronizar con la
@@ -119,16 +221,15 @@ int main(int argc, char* argv[]) {
     // 5. Configurar encriptacion: cargar/generar la clave persistente y
     // restaurar el estado habilitado/deshabilitado guardado en la DB.
     std::cout << "[4/5] Configurando encriptacion...\n";
-    if (alfred::Encryption::instance().initialize(
-            alfred::get_encryption_key_path().string())) {
-        auto enc_enabled = alfred::DBManager::instance().get_app_setting("encryption_enabled");
-        bool enabled = enc_enabled && *enc_enabled == "1";
-        alfred::Encryption::instance().set_enabled(enabled);
-        alfred::log_info(std::string("Encriptacion ") +
-                         (enabled ? "habilitada" : "deshabilitada"));
-    } else {
-        alfred::log_warn("No se pudo inicializar la encriptacion");
-    }
+    auto& encryption = alfred::Encryption::instance();
+    auto enc_enabled = alfred::DBManager::instance().get_app_setting("encryption_enabled");
+    const bool enabled = enc_enabled && *enc_enabled == "1";
+    encryption.initialize(alfred::get_encryption_key_path().string(),
+                          alfred::DBManager::instance().encryption_key_required());
+    alfred::DBManager::instance().validate_encryption_key();
+    // La intencion persistida se respeta incluso si falta la clave o OpenSSL.
+    encryption.set_enabled(enabled);
+    alfred::log_info("Estado de cifrado: " + encryption.status());
 
     // 5.5 Inicializar PDFium (extraccion de PDFs)
     alfred::PdfExtractor::initialize();

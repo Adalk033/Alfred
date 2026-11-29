@@ -23,6 +23,7 @@ public sealed class UiPreferences : INotifyPropertyChanged
     private static readonly string _filePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Alfred", "preferences.json");
+    private bool _saveFailureReported;
 
     public static readonly (string Name, string Hex)[] AccentPalette =
     [
@@ -41,6 +42,11 @@ public sealed class UiPreferences : INotifyPropertyChanged
     /// <summary>Tamaño base del texto (px). Rango razonable: 11–22.</summary>
     public double   FontSize    { get; private set; } = 14.0;
     public bool     Animations  { get; private set; } = true;
+    public bool SendWithCtrlEnter { get; private set; }
+    public string ChatInputPlaceholder => SendWithCtrlEnter
+        ? "Escribe tu pregunta... (Enter para nueva línea)"
+        : "Escribe tu pregunta... (Shift+Enter para nueva línea)";
+    public string SendMessageToolTip => SendWithCtrlEnter ? "Enviar (Ctrl+Enter)" : "Enviar (Enter)";
 
     /// <summary>Prompts rapidos reutilizables (editables por el usuario).</summary>
     public List<string> QuickPrompts { get; private set; } = new()
@@ -112,6 +118,7 @@ public sealed class UiPreferences : INotifyPropertyChanged
             if (Enum.TryParse<UiDensity>(data.Density, out var den)) Density = den;
             FontSize = Math.Clamp(data.FontSize > 0 ? data.FontSize : 14.0, 11, 22);
             Animations = data.Animations;
+            SendWithCtrlEnter = data.SendWithCtrlEnter;
             if (data.QuickPrompts is { Count: > 0 }) QuickPrompts = data.QuickPrompts;
             if (data.PinnedConversations != null) PinnedConversations = data.PinnedConversations;
         }
@@ -120,6 +127,7 @@ public sealed class UiPreferences : INotifyPropertyChanged
 
     private void Save()
     {
+        string temporaryPath = _filePath + ".tmp";
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_filePath)!);
@@ -130,12 +138,22 @@ public sealed class UiPreferences : INotifyPropertyChanged
                 Density   = Density.ToString(),
                 FontSize  = FontSize,
                 Animations = Animations,
+                SendWithCtrlEnter = SendWithCtrlEnter,
                 QuickPrompts = QuickPrompts,
                 PinnedConversations = PinnedConversations,
             };
-            File.WriteAllText(_filePath, JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true }));
+            File.WriteAllText(temporaryPath, JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(temporaryPath, _filePath, overwrite: true);
+            _saveFailureReported = false;
         }
-        catch { /* best effort */ }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            if (_saveFailureReported) return;
+            _saveFailureReported = true;
+            NotificationService.Instance.ShowWarning(
+                "Las preferencias se aplicaron en esta sesión. Si vuelves a cambiar una opción, Alfred volverá a intentar guardar.",
+                "Guardado de preferencias pendiente");
+        }
     }
 
     public void SetTheme(AppTheme theme)
@@ -177,6 +195,14 @@ public sealed class UiPreferences : INotifyPropertyChanged
     {
         if (Animations == on) return;
         Animations = on;
+        Save();
+        RaiseAll();
+    }
+
+    public void SetSendWithCtrlEnter(bool enabled)
+    {
+        if (SendWithCtrlEnter == enabled) return;
+        SendWithCtrlEnter = enabled;
         Save();
         RaiseAll();
     }
@@ -251,6 +277,7 @@ public sealed class UiPreferences : INotifyPropertyChanged
         [JsonPropertyName("density")]   public string Density   { get; set; } = "Comfortable";
         [JsonPropertyName("fontSize")]  public double FontSize  { get; set; } = 14.0;
         [JsonPropertyName("animations")]public bool   Animations { get; set; } = true;
+        [JsonPropertyName("sendWithCtrlEnter")] public bool SendWithCtrlEnter { get; set; }
         [JsonPropertyName("quickPrompts")]        public List<string>? QuickPrompts { get; set; }
         [JsonPropertyName("pinnedConversations")] public List<string>? PinnedConversations { get; set; }
     }

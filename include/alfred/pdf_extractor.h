@@ -49,12 +49,14 @@ public:
     static PdfDocument extract_from_bytes(const uint8_t* data, size_t size,
                                           LLMEngine* llm = nullptr,
                                           int target_tokens = 800,
-                                          int overlap_tokens = 80);
+                                          int overlap_tokens = 80,
+                                          bool page_chunks = false);
 
     static PdfDocument extract_from_path(const std::string& path,
                                          LLMEngine* llm = nullptr,
                                          int target_tokens = 800,
-                                         int overlap_tokens = 80);
+                                         int overlap_tokens = 80,
+                                         bool page_chunks = false);
 
     // Inicializacion/cleanup del backend PDFium. Llamar una vez al arranque
     // y una vez al apagado. Seguro llamar multiple veces.

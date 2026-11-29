@@ -10,7 +10,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   DOTNET_VERSION: '9.0.x'
@@ -86,6 +86,9 @@ jobs:
             break
           }
 
+      - name: Ejecutar pruebas nativas
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
+
       - name: Subir artifact del backend
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
@@ -112,7 +115,7 @@ jobs:
         uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57
 
       - name: Restaurar workloads necesarios
-        run: dotnet workload restore --project ui/Alfred.UI/Alfred.UI.csproj
+        run: dotnet workload restore ui/Alfred.UI/Alfred.UI.csproj
 
       - name: Restaurar dependencias NuGet
         run: dotnet restore ui/Alfred.UI/Alfred.UI.csproj
@@ -155,13 +158,12 @@ jobs:
 
       - name: Obtener version
         id: version
+        env:
+          ALFRED_MANUAL_VERSION: ${{ inputs.version }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            echo "VERSION=${{ github.event.inputs.version }}" >> $env:GITHUB_ENV
-          } else {
-            $tag = "${{ github.ref_name }}"
-            echo "VERSION=$($tag.TrimStart('v'))" >> $env:GITHUB_ENV
-          }
+          $version = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:ALFRED_MANUAL_VERSION } else { $env:GITHUB_REF_NAME.TrimStart('v') }
+          if ($version -notmatch '\A\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\z') { throw 'Version invalida' }
+          "VERSION=$version" >> $env:GITHUB_ENV
 
       - name: Descargar artifacts
         uses: actions/download-artifact@484a0b528fb4d7bd804637ccb632e47a0e638317
@@ -202,6 +204,11 @@ jobs:
             /DSourceDir="${{ github.workspace }}\Alfred-v${{ env.VERSION }}-cpu" `
             installer\alfred.iss
           Move-Item -Path "installer\Alfred-v${{ env.VERSION }}-cpu-win-x64-setup.exe" -Destination .
+
+      - name: Validar ZIP e instalador
+        run: |
+          ./tests/verify_package.ps1 -Archive "Alfred-v$env:VERSION-win-x64-cpu.zip" `
+            -Installer "Alfred-v$env:VERSION-cpu-win-x64-setup.exe" -Variant CPU
 
       - name: Subir archivos a la Release
         uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda

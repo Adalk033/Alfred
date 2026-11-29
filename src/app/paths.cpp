@@ -5,6 +5,7 @@
 #include "alfred/config.h"
 #include <cstdlib>
 #include <vector>
+#include <stdexcept>
 
 #ifdef _WIN32
 #include <shlobj.h>
@@ -15,6 +16,27 @@
 namespace alfred {
 
 fs::path get_app_data_dir() {
+#ifdef _WIN32
+    SetLastError(ERROR_SUCCESS);
+    const DWORD size = GetEnvironmentVariableW(L"ALFRED_DATA_DIR", nullptr, 0);
+    if (size > 0) {
+        std::vector<wchar_t> value(size);
+        const DWORD written = GetEnvironmentVariableW(L"ALFRED_DATA_DIR", value.data(), size);
+        if (written == 0 || written >= size) throw std::runtime_error("ALFRED_DATA_DIR invalido");
+        fs::path override_path(value.data());
+        if (!override_path.is_absolute()) throw std::runtime_error("ALFRED_DATA_DIR debe ser absoluto");
+        return override_path.lexically_normal();
+    }
+    if (GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+        throw std::runtime_error("ALFRED_DATA_DIR vacio o inaccesible");
+#else
+    if (const char* value = std::getenv("ALFRED_DATA_DIR")) {
+        fs::path override_path(value);
+        if (override_path.empty() || !override_path.is_absolute())
+            throw std::runtime_error("ALFRED_DATA_DIR debe ser absoluto");
+        return override_path.lexically_normal();
+    }
+#endif
 #ifdef _WIN32
     // Windows: %APPDATA%/Alfred/
     wchar_t* appdata = nullptr;
@@ -77,10 +99,10 @@ void init_paths() {
     };
 
     for (const auto& dir : dirs) {
-        if (!fs::exists(dir)) {
-            std::error_code ec;
-            fs::create_directories(dir, ec);
-        }
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        if (ec || !fs::is_directory(dir))
+            throw std::runtime_error("No se pudo crear el directorio de datos de Alfred");
     }
 
     // Actualizar config global con rutas resueltas

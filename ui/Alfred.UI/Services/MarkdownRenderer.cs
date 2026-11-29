@@ -10,6 +10,8 @@ using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.UI;
 using Windows.UI.Text;
+using Colors = Microsoft.UI.Colors;
+using FontWeights = Microsoft.UI.Text.FontWeights;
 
 namespace Alfred.UI.Services;
 

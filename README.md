@@ -2,7 +2,7 @@
 
 Alfred is a local AI assistant for Windows. It combines a native C++20 backend with a WinUI 3 desktop interface and runs GGUF language models directly through llama.cpp. Inference, conversations, and document processing stay on the device; Alfred does not require Ollama, Python, a cloud LLM API, or an MCP server.
 
-> Current project version: **v0.3.0 (beta)**. The official desktop distribution targets Windows x64.
+> Current project version: **v0.4.0 (beta)**. The official desktop distribution targets Windows x64.
 
 ## Highlights
 
@@ -11,7 +11,7 @@ Alfred is a local AI assistant for Windows. It combines a native C++20 backend w
 - **Direct Hugging Face integration** to search GGUF repositories and download a selected model with progress and resume support.
 - **Native WinUI 3 interface** with streaming responses, Markdown, code highlighting, quick prompts, and keyboard shortcuts.
 - **Persistent conversations** in SQLite, including pinning, branching/regeneration, bulk deletion, and Markdown export.
-- **Local attachments** with PDF text extraction through PDFium and support for text-based files as prompt context.
+- **Local attachments** with PDF text extraction through PDFium and support for text-based files as prompt context. You can select relevant excerpts and open their page or line references in the chat. You can also choose to keep file names in the conversation.
 - **VRAM-aware model selection** and configurable generation parameters.
 - **Local API protection** through a random per-session `X-Alfred-Token`; `/health` is the only unauthenticated endpoint and wildcard CORS is disabled.
 - **VS Code agent protocol** through `/query/agent/stream`; tools run inside the extension with workspace sandboxing and user approval rather than inside Alfred.
@@ -25,14 +25,14 @@ The application needs internet access only when you choose to search for or down
 
 ### MCP removal
 
-Alfred v0.3.0 has no MCP server, MCP configuration page, or MCP runtime dependency. The VS Code agent protocol is independent from MCP: Alfred emits structured tool requests, while the extension executes approved workspace operations locally. A legacy `%APPDATA%\Alfred\mcp_servers.json` left by an older build is ignored. It is not removed automatically, so it can be deleted manually after confirming that no older Alfred installation still needs it.
+Alfred v0.4.0 has no MCP server, MCP configuration page, or MCP runtime dependency. The VS Code agent protocol is independent from MCP: Alfred emits structured tool requests, while the extension executes approved workspace operations locally. A legacy `%APPDATA%\Alfred\mcp_servers.json` left by an older build is ignored. It is not removed automatically, so it can be deleted manually after confirming that no older Alfred installation still needs it.
 
 ## End-user requirements
 
 - Windows 10 build 19041 or later, x64.
 - x86-64 processor with AVX2 support. This is required by both packages because the CUDA build still runs model setup, tokenization, and other auxiliary operations on the CPU.
 - Enough RAM and free disk space for the selected GGUF model; requirements vary significantly by model size and quantization.
-- GPU package: NVIDIA RTX 20xx or newer with a compatible, up-to-date driver.
+- GPU package: an NVIDIA GPU and a CUDA-compatible driver. Check the release notes for the architectures included in the version you download.
 - CPU package: no NVIDIA GPU is required; generation is slower and still depends on the selected model fitting in system RAM.
 
 ## Installable packages
@@ -58,7 +58,7 @@ After installation, open **Models**, search for a GGUF repository, or copy an ex
 | `%LOCALAPPDATA%\Alfred\api-connection.json` | Ephemeral local API connection data for trusted desktop integrations; removed when Alfred closes |
 | `%LOCALAPPDATA%\Alfred\logs\ui-crash.log` | UI crash details, when an unhandled error occurs |
 
-Backend logs can include the first 80 characters of a prompt for diagnostics. See [SECURITY.md](SECURITY.md) and the [privacy policy](docs/privacy.html) before using highly sensitive data.
+Current backend query logs record operational information without prompt or attachment text. Logs from older versions may still contain prompt excerpts. See [SECURITY.md](SECURITY.md) and the [privacy policy](docs/privacy.html).
 
 ## Technology
 
@@ -87,12 +87,12 @@ Run these commands from a Visual Studio Developer PowerShell:
 cmake -S . -B build -DALFRED_CUDA=OFF
 cmake --build build --config Release --parallel
 
-# Backend: CUDA distribution build (Turing, Ampere, Ada)
-cmake -S . -B build -DALFRED_CUDA=ON '-DALFRED_CUDA_ARCH=75;86;89'
+# Backend: CUDA distribution build (Turing, Ampere, Ada, Blackwell RTX)
+cmake -S . -B build -DALFRED_CUDA=ON '-DALFRED_CUDA_ARCH=75;86;89;120'
 cmake --build build --config Release --parallel
 
 # Frontend: same configuration used by CI
-dotnet workload restore --project ui/Alfred.UI/Alfred.UI.csproj
+dotnet workload restore ui/Alfred.UI/Alfred.UI.csproj
 dotnet restore ui/Alfred.UI/Alfred.UI.csproj
 msbuild ui/Alfred.UI/Alfred.UI.csproj /restore /m /verbosity:minimal `
   /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 `
@@ -106,3 +106,19 @@ CMake fetches the pinned native dependencies with `FetchContent`; vcpkg is not r
 ```
 
 The release workflows in `.github/workflows/` build the same frontend configuration, package the native runtimes, and produce the installer/ZIP names listed above.
+
+### Release hardware validation
+
+| Package | Target | Validate on hardware |
+| --- | --- | --- |
+| CPU | Windows x64, AVX2 | Install or extract, launch and generate a response locally. |
+| CUDA | Turing `sm_75`, Ampere `sm_86`, Ada `sm_89`, and Blackwell RTX `sm_120a` | Launch the packaged backend and generate a response on each GPU family. Confirm that it used CUDA and record the driver and model. |
+
+GGML maps the CMake target `120` to `120a`. The CUDA workflow checks the executable for `sm_120a` and the other target architectures before packaging. To validate real inference on one of those GPUs, run `tests/smoke_backend.ps1 -BackendExe <path> -ModelFile <gguf> -RequireGpu`. The test uses an isolated profile, requires a completed response and checks for CUDA allocations in the engine log. Omit `-RequireGpu` to test CPU inference. [NVIDIA CUDA compute capabilities](https://developer.nvidia.com/cuda/gpus).
+
+### Release checklist
+
+- Match the version in `CMakeLists.txt`, the release tag, the website, and the version passed to `installer/alfred.iss` by each workflow.
+- Test the CPU and CUDA ZIP and installer with `tests/verify_package.ps1`. Run the hardware checks above on the final packages.
+- Start with an empty profile and use the GGUF assistant to import or download a model. Confirm that the chat reports the expected attachment formats and that a local response completes.
+- Open the release page and verify the CPU and CUDA downloads against the published filenames. Confirm that the requirements and privacy policy describe the released build.

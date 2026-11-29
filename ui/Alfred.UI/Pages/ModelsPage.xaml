@@ -11,6 +11,20 @@
 
     <ScrollViewer VerticalScrollBarVisibility="Auto">
         <Grid Padding="{x:Bind Prefs.PagePadding, Mode=OneWay}">
+            <VisualStateManager.VisualStateGroups>
+                <VisualStateGroup>
+                    <VisualState x:Name="WideModelSettings">
+                        <VisualState.StateTriggers>
+                            <AdaptiveTrigger MinWindowWidth="900" />
+                        </VisualState.StateTriggers>
+                        <VisualState.Setters>
+                            <Setter Target="ConfigProfiles.Orientation" Value="Horizontal" />
+                            <Setter Target="QuickProfiles.Orientation" Value="Horizontal" />
+                            <Setter Target="ConfigActions.Orientation" Value="Horizontal" />
+                        </VisualState.Setters>
+                    </VisualState>
+                </VisualStateGroup>
+            </VisualStateManager.VisualStateGroups>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
@@ -38,7 +52,10 @@
                         <StackPanel Grid.Column="0" Spacing="4">
                             <TextBlock Text="LLM" FontSize="12" FontWeight="SemiBold"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            <TextBlock x:Name="LlmStatus" Text="Cargando..." FontSize="13" />
+                            <TextBlock x:Name="LlmStatus" Text="Consultando modelo..." FontSize="13"
+                                       TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                            <TextBlock x:Name="RuntimeStatus" TextWrapping="Wrap" FontSize="12"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed" />
                         </StackPanel>
                     </Grid>
                 </StackPanel>
@@ -48,8 +65,37 @@
             <Border Grid.Row="2" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                     CornerRadius="8" Padding="16,12" Margin="0,0,0,20">
                 <StackPanel Spacing="10">
-                    <TextBlock Text="Descargar modelo desde HuggingFace" FontWeight="SemiBold" FontSize="14" />
-                    <TextBlock Text="Pega la URL o nombre del modelo (ej. google/gemma-3-4b-it, openai/gpt-oss-20b) y se buscaran las versiones GGUF disponibles."
+                    <StackPanel.Resources>
+                        <ResourceDictionary>
+                            <ResourceDictionary.ThemeDictionaries>
+                                <ResourceDictionary x:Key="Dark">
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#363C53" />
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#454F70" />
+                                    <SolidColorBrush x:Key="ModelFileHoverFill" Color="#363C53" />
+                                </ResourceDictionary>
+                                <ResourceDictionary x:Key="Light">
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#E4EAFA" />
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#D7E1FB" />
+                                    <SolidColorBrush x:Key="ModelFileHoverFill" Color="#E4EAFA" />
+                                </ResourceDictionary>
+                                <ResourceDictionary x:Key="HighContrast">
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
+                                    <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
+                                    <SolidColorBrush x:Key="ModelFileHoverFill" Color="Transparent" />
+                                </ResourceDictionary>
+                            </ResourceDictionary.ThemeDictionaries>
+                        </ResourceDictionary>
+                    </StackPanel.Resources>
+                    <TextBlock Text="Elige cómo configurar Alfred" FontWeight="SemiBold" FontSize="16" />
+                    <TextBlock Text="Puedes importar un GGUF de tu equipo o elegir una de estas opciones. Verás los detalles antes de descargar." TextWrapping="Wrap" />
+                    <Button Content="Importar modelo local" Click="OnImportGgufFile" />
+                    <ComboBox x:Name="StarterModelCombo" Header="Opciones para empezar" DisplayMemberPath="Label"
+                              SelectionChanged="OnStarterModelSelected" HorizontalAlignment="Stretch" />
+                    <TextBlock x:Name="StarterDetails" TextWrapping="Wrap" />
+                    <Button x:Name="StarterDownloadButton" Content="Descargar y usar" Click="OnStarterDownload" IsEnabled="False" />
+                    <Button Content="Volver al chat" Click="OnGoToChat" />
+                    <TextBlock Text="Búsqueda libre en Hugging Face" FontWeight="SemiBold" FontSize="14" />
+                    <TextBlock Text="Busca por nombre o URL. Alfred consulta Hugging Face al buscar y descargar modelos."
                                FontSize="12" TextWrapping="Wrap"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
@@ -61,6 +107,7 @@
                         </Grid.ColumnDefinitions>
 
                         <TextBox x:Name="SearchBox" Grid.Column="0"
+                                 AutomationProperties.Name="Modelo o repositorio en Hugging Face"
                                  PlaceholderText="google/gemma-3-4b-it  o  https://huggingface.co/openai/gpt-oss-20b"
                                  VerticalAlignment="Center"
                                  KeyDown="OnSearchKeyDown" />
@@ -72,8 +119,10 @@
 
                     <!-- Indicador de busqueda -->
                     <ProgressBar x:Name="SearchProgress" IsIndeterminate="True"
+                                 AutomationProperties.Name="Buscando archivos GGUF"
                                  Height="4" Visibility="Collapsed" />
-                    <TextBlock x:Name="SearchStatusText" FontSize="11"
+                    <TextBlock x:Name="SearchStatusText" FontSize="11" TextWrapping="Wrap"
+                               AutomationProperties.LiveSetting="Polite"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                Visibility="Collapsed" />
 
@@ -90,49 +139,73 @@
                         <TextBlock x:Name="FileResultsHeader" Text="Archivos disponibles:"
                                    FontSize="12" FontWeight="SemiBold" Margin="0,4,0,0" />
                         <ListView x:Name="FileListView" SelectionMode="None" MaxHeight="350">
+                            <ListView.ItemContainerStyle>
+                                <Style TargetType="ListViewItem">
+                                    <Setter Property="Padding" Value="0" />
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                    <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                                </Style>
+                            </ListView.ItemContainerStyle>
                             <ListView.ItemTemplate>
                                 <DataTemplate>
-                                    <Grid Padding="8,6" ColumnSpacing="10">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
+                                    <Grid Background="Transparent"
+                                          PointerEntered="OnFileRowPointerEntered" PointerExited="OnFileRowPointerExited"
+                                          DataContextChanged="OnFileRowDataContextChanged">
+                                        <Border x:Name="FileRowHighlight" CornerRadius="4" Opacity="0"
+                                                Background="{ThemeResource ModelFileHoverFill}"
+                                                BorderBrush="{ThemeResource AlfredAccent}" BorderThickness="1"
+                                                IsHitTestVisible="False" />
+                                        <Grid Padding="8,6" ColumnSpacing="10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
 
-                                        <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding FileName}"
-                                                       FontSize="{Binding SmallFontSize, Source={StaticResource Prefs}}"
-                                                       FontWeight="SemiBold" />
-                                            <TextBlock Text="{Binding Quantization}"
-                                                       FontSize="{Binding TinyFontSize, Source={StaticResource Prefs}}"
-                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                        </StackPanel>
+                                            <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding FileName}"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           ToolTipService.ToolTip="{Binding FileName}"
+                                                           FontSize="{Binding SmallFontSize, Source={StaticResource Prefs}}"
+                                                           FontWeight="SemiBold" />
+                                                <TextBlock Text="{Binding Quantization}"
+                                                           FontSize="{Binding TinyFontSize, Source={StaticResource Prefs}}"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            </StackPanel>
 
-                                        <TextBlock Grid.Column="1" VerticalAlignment="Center"
-                                                   FontSize="{Binding CaptionFontSize, Source={StaticResource Prefs}}"
-                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}">
-                                            <Run Text="{Binding SizeGb}" />
-                                            <Run Text=" GB" />
-                                        </TextBlock>
+                                            <TextBlock Grid.Column="1" VerticalAlignment="Center"
+                                                       FontSize="{Binding CaptionFontSize, Source={StaticResource Prefs}}"
+                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                                                <Run Text="{Binding SizeGb}" />
+                                                <Run Text=" GB" />
+                                            </TextBlock>
 
-                                        <Button Grid.Column="2" Content="Descargar"
-                                                Click="OnDownloadGgufFile"
-                                                Tag="{Binding}"
-                                                Padding="10,4" VerticalAlignment="Center" />
+                                            <Button Grid.Column="2" Content="Descargar"
+                                                    AutomationProperties.HelpText="{Binding FileName}"
+                                                    ToolTipService.ToolTip="{Binding FileName}"
+                                                    Click="OnDownloadGgufFile"
+                                                    Tag="{Binding}"
+                                                    Padding="10,4" VerticalAlignment="Center" />
+                                        </Grid>
                                     </Grid>
                                 </DataTemplate>
                             </ListView.ItemTemplate>
                         </ListView>
                     </StackPanel>
 
-                    <!-- Progreso de descarga -->
+                    <Button x:Name="ImportModelButton" Content="Importar GGUF" Click="OnImportGgufFile" />
+                    <TextBlock Text="Elige un archivo GGUF completo de tu equipo. Los modelos divididos en fragmentos no se admiten en este flujo."
+                               TextWrapping="Wrap" FontSize="11"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
+                    <!-- Progreso de descarga e importación -->
                     <ProgressBar x:Name="DownloadProgressBar" Minimum="0" Maximum="100"
+                                 AutomationProperties.Name="Progreso de la operación del modelo"
                                  Height="4" Visibility="Collapsed" />
-                    <TextBlock x:Name="DownloadProgressText" FontSize="11"
+                    <TextBlock x:Name="DownloadProgressText" FontSize="11" TextWrapping="Wrap"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                Visibility="Collapsed" />
-                    <Button x:Name="CancelDownloadButton" Content="Cancelar descarga"
+                    <Button x:Name="CancelDownloadButton" Content="Cancelar operación"
                             Click="OnCancelDownload" Padding="10,4"
                             Visibility="Collapsed" />
 
@@ -164,11 +237,10 @@
                                            FontSize="{Binding TinyFontSize, Source={StaticResource Prefs}}"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                            TextTrimming="CharacterEllipsis" />
-                                <TextBlock Text="{Binding VramFit}"
-                                           Visibility="{Binding HasVramFit, Converter={StaticResource BoolToVis}}"
+                                <TextBlock Text="{Binding EstimateDescription}"
                                            FontSize="{Binding TinyFontSize, Source={StaticResource Prefs}}"
                                            FontWeight="SemiBold"
-                                           Foreground="{StaticResource AlfredAccent}" />
+                                           Foreground="{ThemeResource AlfredAccent}" />
                             </StackPanel>
 
                             <TextBlock Grid.Column="1" VerticalAlignment="Center"
@@ -179,10 +251,12 @@
                             </TextBlock>
 
                             <Button Grid.Column="2" Content="Usar como LLM"
+                                    AutomationProperties.HelpText="{Binding Name}"
                                     Click="OnChangeModel" Tag="{Binding Path}"
                                     Padding="12,4" VerticalAlignment="Center" />
 
                             <Button Grid.Column="3" Content="Eliminar"
+                                    AutomationProperties.HelpText="{Binding Name}"
                                     Click="OnDeleteModel" Tag="{Binding Name}"
                                     Padding="12,4" VerticalAlignment="Center"
                                     Foreground="#E74C3C" />
@@ -220,7 +294,7 @@
                                 CornerRadius="4" Padding="8,3"
                                 Background="{ThemeResource SystemFillColorNeutralBackgroundBrush}"
                                 VerticalAlignment="Center">
-                            <TextBlock x:Name="ConfigModeText" Text="Custom" FontSize="11"
+                            <TextBlock x:Name="ConfigModeText" Text="Personalizado" FontSize="11"
                                        FontWeight="SemiBold"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         </Border>
@@ -233,8 +307,22 @@
                     <InfoBar x:Name="ConfigInfoBar" IsOpen="False" IsClosable="True"
                              Severity="Informational" />
 
+                    <TextBlock Text="Elige una configuración. Los cambios de respuesta se aplican al guardar; los de carga requieren recargar el modelo." TextWrapping="Wrap" />
+                    <StackPanel x:Name="ConfigProfiles" Spacing="8">
+                        <Button x:Name="AutoTuneButton" Content="Automático" Click="OnAutoTune" />
+                        <Button x:Name="LowMemoryButton" Content="Menor consumo" Click="OnLowMemory" />
+                    </StackPanel>
+                    <Expander Header="Recuperar un perfil probado" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                        <StackPanel Spacing="8">
+                            <ComboBox x:Name="VerifiedProfileModelCombo" Header="Modelo" DisplayMemberPath="Name"
+                                      HorizontalAlignment="Stretch" />
+                            <Button Content="Cargar valores del perfil" Click="OnRestoreVerifiedProfile" />
+                        </StackPanel>
+                    </Expander>
+                    <Expander x:Name="AdvancedSettingsExpander" Header="Ajustes avanzados">
+                      <StackPanel Spacing="12">
                     <!-- Parametros de carga -->
-                    <TextBlock Text="Parametros de carga (requieren reinicio)" FontWeight="SemiBold"
+                    <TextBlock Text="Parámetros de carga (requieren recarga)" FontWeight="SemiBold"
                                FontSize="13" Margin="0,4,0,0"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
@@ -261,7 +349,7 @@
                                    SmallChange="1" LargeChange="10" />
 
                         <NumberBox x:Name="NBatchBox" Grid.Row="1" Grid.Column="0"
-                                   Header="Tamano de batch (n_batch)"
+                                   Header="Tamaño de lote (n_batch)"
                                    Minimum="1" Maximum="8192"
                                    SpinButtonPlacementMode="Inline"
                                    SmallChange="64" LargeChange="256" />
@@ -274,7 +362,7 @@
                     </Grid>
 
                     <!-- Parametros de sampling -->
-                    <TextBlock Text="Parametros de sampling (se aplican en caliente)"
+                    <TextBlock Text="Parámetros de generación (se aplican al guardar)"
                                FontWeight="SemiBold" FontSize="13" Margin="0,8,0,0"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
@@ -301,20 +389,20 @@
                                    SmallChange="0.05" LargeChange="0.1" />
 
                         <NumberBox x:Name="MaxTokensBox" Grid.Row="1" Grid.Column="0"
-                                   Header="Max tokens"
+                                   Header="Máximo de tokens"
                                    Minimum="1" Maximum="131072"
                                    SpinButtonPlacementMode="Inline"
                                    SmallChange="256" LargeChange="1024" />
 
                         <NumberBox x:Name="SeedBox" Grid.Row="1" Grid.Column="1"
-                                   Header="Seed (-1 = aleatorio)"
+                                   Header="Semilla (-1 = aleatoria)"
                                    Minimum="-1" Maximum="999999999"
                                    SpinButtonPlacementMode="Inline"
                                    SmallChange="1" LargeChange="100" />
                     </Grid>
 
                           <ToggleSwitch x:Name="ThinkingEnabledToggle"
-                                  Header="Modo thinking del modelo"
+                                  Header="Modo de razonamiento del modelo"
                                   OffContent="Desactivado" OnContent="Activado"
                                   Toggled="OnAdvancedToggled" />
                         <TextBlock Text="Cuando esta activado se inyecta el token &lt;|think|&gt; al inicio del system prompt. La UI y el historial solo muestran la respuesta final."
@@ -322,13 +410,13 @@
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
                     <!-- Tuning avanzado -->
-                    <Expander Header="Tuning avanzado"
+                    <Expander Header="Opciones adicionales"
                               HorizontalAlignment="Stretch"
                               HorizontalContentAlignment="Stretch">
                         <StackPanel Spacing="12" Padding="0,8">
 
-                            <!-- Aceleracion GPU -->
-                            <TextBlock Text="Aceleracion GPU" FontWeight="SemiBold" FontSize="13"
+                            <!-- Aceleración GPU -->
+                            <TextBlock Text="Aceleración GPU" FontWeight="SemiBold" FontSize="13"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
                             <Grid ColumnSpacing="24" RowSpacing="12">
@@ -355,12 +443,12 @@
                                               Toggled="OnAdvancedToggled" />
 
                                 <ToggleSwitch x:Name="UseMmapToggle" Grid.Row="1" Grid.Column="0"
-                                              Header="Usar mmap"
+                                              Header="Usar memoria mapeada (mmap)"
                                               OffContent="No" OnContent="Si"
                                               Toggled="OnAdvancedToggled" />
 
                                 <ToggleSwitch x:Name="UseMlockToggle" Grid.Row="1" Grid.Column="1"
-                                              Header="Lockear modelo en RAM (use_mlock)"
+                                              Header="Mantener modelo en RAM (use_mlock)"
                                               OffContent="No" OnContent="Si"
                                               Toggled="OnAdvancedToggled" />
                             </Grid>
@@ -403,7 +491,7 @@
                             </Grid>
 
                             <!-- Batch avanzado -->
-                            <TextBlock Text="Procesamiento de batch" FontWeight="SemiBold" FontSize="13"
+                            <TextBlock Text="Procesamiento por lotes" FontWeight="SemiBold" FontSize="13"
                                        Margin="0,8,0,0"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
@@ -426,8 +514,8 @@
                                            SmallChange="1" LargeChange="4" />
                             </Grid>
 
-                            <!-- Sampling avanzado -->
-                            <TextBlock Text="Sampling avanzado" FontWeight="SemiBold" FontSize="13"
+                            <!-- Generación avanzada -->
+                            <TextBlock Text="Generación avanzada" FontWeight="SemiBold" FontSize="13"
                                        Margin="0,8,0,0"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
@@ -454,35 +542,35 @@
                                            SmallChange="0.01" LargeChange="0.05" />
 
                                 <NumberBox x:Name="RepeatPenaltyBox" Grid.Row="1" Grid.Column="0"
-                                           Header="Repeat penalty (1.0 = off)"
+                                           Header="Penalización de repetición (1.0 = desactivada)"
                                            Minimum="0.5" Maximum="2"
                                            SpinButtonPlacementMode="Inline"
                                            SmallChange="0.05" LargeChange="0.1" />
 
                                 <NumberBox x:Name="RepeatLastNBox" Grid.Row="1" Grid.Column="1"
-                                           Header="Repeat last N (-1 = n_ctx, 0 = off)"
+                                           Header="Últimos tokens para repetición (-1 = contexto, 0 = desactivado)"
                                            Minimum="-1" Maximum="4096"
                                            SpinButtonPlacementMode="Inline"
                                            SmallChange="8" LargeChange="64" />
                             </Grid>
 
                             <!-- Preset profiles -->
-                            <TextBlock Text="Presets rapidos" FontWeight="SemiBold" FontSize="13"
+                            <TextBlock Text="Perfiles rápidos" FontWeight="SemiBold" FontSize="13"
                                        Margin="0,8,0,0"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            <StackPanel Orientation="Horizontal" Spacing="8">
+                            <StackPanel x:Name="QuickProfiles" Spacing="8">
                                 <Button Content="Velocidad" Click="OnPresetSpeed" Padding="12,4" />
                                 <Button Content="Balanceado" Click="OnPresetBalanced" Padding="12,4" />
                                 <Button Content="Calidad" Click="OnPresetQuality" Padding="12,4" />
                             </StackPanel>
-                            <TextBlock Text="Los presets cambian los valores en pantalla. Pulsa 'Guardar configuracion' para aplicarlos."
+                            <TextBlock Text="Los presets cambian los valores en pantalla. Pulsa 'Guardar configuración' para aplicarlos."
                                        FontSize="11" TextWrapping="Wrap"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         </StackPanel>
                     </Expander>
 
-                    <!-- Gestion de memoria (movido desde SettingsPage) -->
-                    <TextBlock Text="Gestion de memoria" FontWeight="SemiBold" FontSize="13"
+                    <!-- Gestión de memoria (movido desde SettingsPage) -->
+                    <TextBlock Text="Gestión de memoria" FontWeight="SemiBold" FontSize="13"
                                Margin="0,8,0,0"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
@@ -515,30 +603,25 @@
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
                     <!-- Botones -->
-                    <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,8,0,0">
-                        <Button x:Name="SaveConfigButton" Click="OnSaveConfig"
+                    <StackPanel x:Name="ConfigActions" Spacing="12" Margin="0,8,0,0">
+                        <Button x:Name="SaveConfigButton" Click="OnSaveConfig" IsEnabled="False"
                                 Style="{StaticResource AccentButtonStyle}" Padding="16,8">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon Glyph="&#xE74E;" FontSize="14" />
-                                <TextBlock Text="Guardar configuracion" />
-                            </StackPanel>
-                        </Button>
-                        <Button x:Name="AutoTuneButton" Click="OnAutoTune"
-                                Padding="16,8">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                <FontIcon Glyph="&#xE945;" FontSize="14" />
-                                <TextBlock Text="Auto Tune (Recommended)" />
+                                <TextBlock Text="Guardar configuración" />
                             </StackPanel>
                         </Button>
                         <Button x:Name="ResetConfigButton" Click="OnResetConfig"
                                 Padding="16,8">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon Glyph="&#xE777;" FontSize="14" />
-                                <TextBlock Text="Restore Defaults" />
+                                <TextBlock Text="Restaurar valores" />
                             </StackPanel>
                         </Button>
                     </StackPanel>
 
+                      </StackPanel>
+                    </Expander>
                     <!-- Hardware info (visible tras auto-tune) -->
                     <TextBlock x:Name="HardwareInfoText" FontSize="11"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"

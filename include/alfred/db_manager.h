@@ -33,6 +33,23 @@ struct ConversationMessage {
     std::string content;
     std::string timestamp;
     std::string metadata;
+    // Vacio significa campo ausente de un cliente legado; "[]" borra nombres.
+    std::string attachment_names_json;
+};
+
+struct ConversationSnapshot {
+    ConversationThread thread;
+    int64_t revision = 0;
+    std::vector<ConversationMessage> messages;
+};
+
+constexpr int64_t MESSAGE_CONVERSATION_NOT_FOUND = -1;
+constexpr int64_t MESSAGE_REVISION_CONFLICT = -2;
+
+enum class ReplaceMessagesStatus { success, not_found, conflict };
+struct ReplaceMessagesResult {
+    ReplaceMessagesStatus status;
+    int64_t revision = 0;
 };
 
 struct DocumentMeta {
@@ -58,19 +75,29 @@ public:
 
     // Inicializar base de datos (crear tablas, migraciones)
     void initialize(const std::string& db_path);
+    bool encryption_key_required();
+    void validate_encryption_key();
+    void set_encryption_enabled(bool enabled);
 
     // --- Conversaciones ---
     std::string create_conversation(const std::string& title = "");
     std::optional<ConversationThread> get_conversation(const std::string& id);
-    std::vector<ConversationThread> list_conversations(int limit = 50, int offset = 0);
-    void update_conversation_title(const std::string& id, const std::string& title);
+    std::vector<ConversationThread> list_conversations(int limit = 50, int offset = 0,
+                                                        const std::string& title_query = "");
+    bool update_conversation_title(const std::string& id, const std::string& title);
     void delete_conversation(const std::string& id);
     int delete_conversations(const std::vector<std::string>& ids);
-    void add_message(const std::string& conversation_id, const std::string& role,
-                     const std::string& content, const std::string& metadata = "");
+    int64_t add_message(const std::string& conversation_id, const std::string& role,
+                     const std::string& content, const std::string& metadata = "",
+                     std::optional<int64_t> expected_revision = std::nullopt,
+                     const std::string& attachment_names_json = "[]");
     std::vector<ConversationMessage> get_messages(const std::string& conversation_id,
                                                    int limit = 50);
     void clear_messages(const std::string& conversation_id);
+    std::optional<ConversationSnapshot> get_conversation_snapshot(const std::string& id);
+    std::optional<int64_t> get_conversation_revision(const std::string& id);
+    ReplaceMessagesResult replace_messages(const std::string& id, int64_t expected_revision,
+                                           const std::vector<ConversationMessage>& messages);
     std::vector<ConversationThread> search_conversations(const std::string& query);
     std::optional<std::string> get_conversation_metadata(const std::string& id);
     void update_conversation_metadata(const std::string& id, const std::string& metadata);
@@ -108,6 +135,7 @@ public:
 
     // --- Settings de app ---
     void set_app_setting(const std::string& key, const std::string& value);
+    void set_app_settings(const std::unordered_map<std::string, std::string>& settings);
     std::optional<std::string> get_app_setting(const std::string& key);
 
 private:

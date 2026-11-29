@@ -23,15 +23,18 @@ std::optional<ConversationThread> ConversationManager::get_conversation(const st
     return DBManager::instance().get_conversation(id);
 }
 
-std::vector<ConversationThread> ConversationManager::list_conversations(int limit, int offset) {
-    return DBManager::instance().list_conversations(limit, offset);
+std::vector<ConversationThread> ConversationManager::list_conversations(
+    int limit, int offset, const std::string& title_query) {
+    return DBManager::instance().list_conversations(limit, offset, title_query);
 }
 
-void ConversationManager::add_message(const std::string& conversation_id,
+int64_t ConversationManager::add_message(const std::string& conversation_id,
                                        const std::string& role,
                                        const std::string& content,
-                                       const std::string& metadata) {
-    DBManager::instance().add_message(conversation_id, role, content, metadata);
+                                       const std::string& metadata,
+                                       std::optional<int64_t> expected_revision,
+                                       const std::string& attachment_names_json) {
+    return DBManager::instance().add_message(conversation_id, role, content, metadata, expected_revision, attachment_names_json);
 }
 
 std::vector<ConversationMessage> ConversationManager::get_history(
@@ -39,8 +42,8 @@ std::vector<ConversationMessage> ConversationManager::get_history(
     return DBManager::instance().get_messages(conversation_id, max_messages);
 }
 
-void ConversationManager::update_title(const std::string& id, const std::string& title) {
-    DBManager::instance().update_conversation_title(id, title);
+bool ConversationManager::update_title(const std::string& id, const std::string& title) {
+    return DBManager::instance().update_conversation_title(id, title);
 }
 
 void ConversationManager::clear_messages(const std::string& id) {

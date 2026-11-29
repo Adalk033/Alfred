@@ -10,7 +10,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   DOTNET_VERSION: '9.0.x'
@@ -34,17 +34,10 @@ jobs:
           cuda: ${{ env.CUDA_VERSION }}
           method: 'network'
 
-      - name: Limpiar build previo
-        shell: pwsh
-        run: |
-          if (Test-Path build) {
-            Remove-Item -Recurse -Force build
-          }
-
       - name: Configurar CMake (Release + CUDA)
         shell: pwsh
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DALFRED_CUDA=ON -DGGML_CUDA=ON -DLLAMA_CUDA=ON -DALFRED_CUDA_ARCH="75;86;89"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DALFRED_CUDA=ON -DGGML_CUDA=ON -DLLAMA_CUDA=ON '-DALFRED_CUDA_ARCH=75;86;89;120'
 
       - name: Dump diagnostico CUDA de CMake
         shell: pwsh
@@ -125,6 +118,21 @@ jobs:
       - name: Compilar
         run: cmake --build build --config Release --parallel
 
+      - name: Verificar arquitecturas CUDA en el ejecutable
+        shell: pwsh
+        run: |
+          if (-not $env:CUDA_PATH) { throw 'CUDA_PATH no esta disponible' }
+          $cuobjdump = Join-Path $env:CUDA_PATH 'bin\cuobjdump.exe'
+          if (-not (Test-Path -LiteralPath $cuobjdump -PathType Leaf)) { throw 'No se encontro cuobjdump' }
+          $binary = (Resolve-Path -LiteralPath 'build/Release/alfred.exe').Path
+          $images = & $cuobjdump --list-elf $binary
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo inspeccionar el ejecutable CUDA' }
+          $imageList = $images -join "`n"
+          # GGML convierte el objetivo 120 en 120a para Blackwell.
+          foreach ($architecture in @('75', '86', '89', '120a')) {
+            if ($imageList -notmatch "\bsm_${architecture}\b") { throw "Falta cubin sm_$architecture" }
+          }
+
       - name: Copiar runtime CUDA requerido al output
         shell: pwsh
         run: |
@@ -199,6 +207,9 @@ jobs:
             break
           }
 
+      - name: Ejecutar pruebas nativas
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
+
       - name: Subir artifact del backend
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
@@ -225,7 +236,7 @@ jobs:
         uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57
 
       - name: Restaurar workloads necesarios
-        run: dotnet workload restore --project ui/Alfred.UI/Alfred.UI.csproj
+        run: dotnet workload restore ui/Alfred.UI/Alfred.UI.csproj
 
       - name: Restaurar dependencias NuGet
         run: dotnet restore ui/Alfred.UI/Alfred.UI.csproj
@@ -268,13 +279,12 @@ jobs:
 
       - name: Obtener version
         id: version
+        env:
+          ALFRED_MANUAL_VERSION: ${{ inputs.version }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            echo "VERSION=${{ github.event.inputs.version }}" >> $env:GITHUB_ENV
-          } else {
-            $tag = "${{ github.ref_name }}"
-            echo "VERSION=$($tag.TrimStart('v'))" >> $env:GITHUB_ENV
-          }
+          $version = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:ALFRED_MANUAL_VERSION } else { $env:GITHUB_REF_NAME.TrimStart('v') }
+          if ($version -notmatch '\A\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\z') { throw 'Version invalida' }
+          "VERSION=$version" >> $env:GITHUB_ENV
 
       - name: Descargar artifacts
         uses: actions/download-artifact@484a0b528fb4d7bd804637ccb632e47a0e638317
@@ -294,7 +304,8 @@ jobs:
 
           Requisitos:
           - Windows 10 (19041) o superior
-          - GPU NVIDIA con CUDA (RTX 20xx, 30xx o 40xx) recomendado
+          - GPU NVIDIA y controlador compatible con CUDA 13.2
+          - Arquitecturas objetivo: Turing, Ampere, Ada y Blackwell RTX
           - Sin GPU: usa la variante alfred-cpu
 
           Uso:
@@ -315,6 +326,11 @@ jobs:
             /DSourceDir="${{ github.workspace }}\Alfred-v${{ env.VERSION }}" `
             installer\alfred.iss
           Move-Item -Path "installer\Alfred-v${{ env.VERSION }}-win-x64-setup.exe" -Destination .
+
+      - name: Validar ZIP e instalador
+        run: |
+          ./tests/verify_package.ps1 -Archive "Alfred-v$env:VERSION-win-x64.zip" `
+            -Installer "Alfred-v$env:VERSION-win-x64-setup.exe" -Variant CUDA
 
       - name: Crear GitHub Release
         uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda
@@ -345,5 +361,6 @@ jobs:
 
             ### Requisitos
             - Windows 10 (19041+) o Windows 11
-            - GPU NVIDIA (RTX 20xx/30xx/40xx) para aceleracion CUDA
+            - GPU NVIDIA y controlador compatibles con CUDA 13.2 para aceleracion
+            - Arquitecturas incluidas: Turing, Ampere, Ada y Blackwell RTX
             - Sin GPU: usa la variante `-cpu` de esta misma release

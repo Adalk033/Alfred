@@ -24,7 +24,10 @@ public sealed class HfGgufFile
     public string FileName { get; set; } = "";
     public long SizeBytes { get; set; }
     public double SizeGb => Math.Round(SizeBytes / (1024.0 * 1024.0 * 1024.0), 2);
-    public string DownloadUrl => $"https://huggingface.co/{RepoId}/resolve/main/{FileName}";
+    public string Revision { get; set; } = "";
+    public string? Sha256 { get; set; }
+    public string DownloadUrl => $"https://huggingface.co/{EscapePath(RepoId)}/resolve/{Uri.EscapeDataString(Revision)}/{EscapePath(FileName)}";
+    private static string EscapePath(string value) => string.Join("/", value.Split('/').Select(Uri.EscapeDataString));
     public string Quantization { get; set; } = "";
 }
 
@@ -40,13 +43,10 @@ public sealed partial class HuggingFaceService : IDisposable
         PropertyNameCaseInsensitive = true
     };
 
-    public HuggingFaceService()
+    public HuggingFaceService(HttpClient? httpClient = null)
     {
-        _http = new HttpClient
-        {
-            BaseAddress = new Uri("https://huggingface.co/"),
-            Timeout = TimeSpan.FromSeconds(30)
-        };
+        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        _http.BaseAddress ??= new Uri("https://huggingface.co/");
         _http.DefaultRequestHeaders.UserAgent.Add(
             new ProductInfoHeaderValue("Alfred", "2.0.0"));
     }
@@ -153,7 +153,14 @@ public sealed partial class HuggingFaceService : IDisposable
 
         try
         {
-            string url = $"api/models/{repoId}/tree/main";
+            string escapedRepo = string.Join("/", repoId.Split('/').Select(Uri.EscapeDataString));
+            using var info = await _http.GetAsync($"api/models/{escapedRepo}", ct);
+            if (!info.IsSuccessStatusCode) return files;
+            using var metadata = JsonDocument.Parse(await info.Content.ReadAsStringAsync(ct));
+            if (!metadata.RootElement.TryGetProperty("sha", out var shaElement)) return files;
+            string revision = shaElement.GetString() ?? "";
+            if (revision.Length != 40 || !revision.All(Uri.IsHexDigit)) return files;
+            string url = $"api/models/{escapedRepo}/tree/{revision}?recursive=true";
             using var response = await _http.GetAsync(url, ct);
             if (!response.IsSuccessStatusCode)
                 return files;
@@ -173,7 +180,9 @@ public sealed partial class HuggingFaceService : IDisposable
                 {
                     RepoId = repoId,
                     FileName = entry.Path,
+                    Revision = revision,
                     SizeBytes = entry.Size,
+                    Sha256 = entry.Lfs?.Oid is { Length: 64 } oid && oid.All(Uri.IsHexDigit) ? oid : null,
                     Quantization = quant
                 });
             }
@@ -238,6 +247,15 @@ public sealed partial class HuggingFaceService : IDisposable
 
         [JsonPropertyName("type")]
         public string? Type { get; set; }
+
+        [JsonPropertyName("lfs")]
+        public HfLfs? Lfs { get; set; }
+    }
+
+    private sealed class HfLfs
+    {
+        [JsonPropertyName("oid")]
+        public string? Oid { get; set; }
     }
 
     [GeneratedRegex(@"https?://huggingface\.co/([^/]+/[^/]+)")]

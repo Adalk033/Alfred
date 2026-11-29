@@ -24,12 +24,30 @@
 namespace alfred {
 
 using json = nlohmann::json;
+struct AppConfig;
+
+struct StreamingMetrics {
+    double queue_ms = -1.0;
+    double load_ms = -1.0;
+    double first_content_ms = -1.0;
+    double tokenize_ms = -1.0;
+    double prefill_ms = -1.0;
+    double decode_ms = -1.0;
+    double first_token_ms = -1.0;
+    double decode_tokens_per_second = 0.0;
+    int tokens_prompt = 0;
+    int tokens_generated = 0;
+    int tokens_reused = 0;
+};
 
 struct QueryResult {
     std::string answer;
     bool from_cache = false;
     bool cancelled = false;         // true si el usuario cancelo el streaming
     bool is_error = false;          // true si la generacion fallo (no persistir)
+    bool interrupted = false;       // el receptor dejo de aceptar tokens
+    std::string error_code;
+    StreamingMetrics metrics;
     double total_time_ms = 0.0;
 };
 
@@ -49,7 +67,7 @@ public:
 
     // Query principal - el punto de entrada para todas las consultas
     QueryResult query(const std::string& question,
-                      const std::string& conversation_id = "");
+                      const std::string& conversation_id = "", bool has_attachments = false);
 
     // Callbacks para query_streaming
     using StartedCallback = std::function<void(uint64_t request_id)>;
@@ -62,7 +80,7 @@ public:
     QueryResult query_streaming(const std::string& question,
                                  StartedCallback on_started,
                                  TokenStreamCallback on_token,
-                                 const std::string& conversation_id = "");
+                                 const std::string& conversation_id = "", bool has_attachments = false);
 
     // Cancela un query streaming en curso. Si request_id == 0, cancela el
     // activo sin importar id. Devuelve true si habia algo que cancelar.
@@ -78,6 +96,8 @@ public:
         std::vector<ToolCall> tool_calls;
         bool cancelled = false;
         bool is_error = false;
+        std::string error_code;
+        StreamingMetrics metrics;
         double total_time_ms = 0.0;
     };
 
@@ -88,10 +108,16 @@ public:
         StartedCallback on_started,
         TokenStreamCallback on_token,
         ToolCallStreamCallback on_tool_call,
-        const std::string& conversation_id = "");
+        const std::string& conversation_id = "", bool has_attachments = false);
 
     // Cambiar modelo LLM
     ModelChangeResult change_model(const std::string& model_path);
+
+    // Coordina aplicacion de muestreo con carga y warm-up.
+    void apply_sampling_config(const AppConfig& config);
+
+    // Perfil verificado para el archivo y hardware actuales; no carga el modelo.
+    std::optional<json> verified_profile(const std::string& model_path);
 
     // Descargar modelo actual (liberar GPU/RAM)
     void unload_current_model();
@@ -105,6 +131,7 @@ public:
     bool is_initialized() const;
     ModelLifecycle& lifecycle() { return lifecycle_; }
     ModelState model_state() const { return lifecycle_.state(); }
+    std::optional<bool> has_configured_model();
 
     // Resuelve el template del system prompt sustituyendo perfil de usuario,
     // tono y custom_instructions. Uso publico: token accounting coherente
@@ -121,6 +148,8 @@ private:
     // concurrente anulara la cancelacion pendiente de A).
     std::atomic<uint64_t> next_request_id_{1};
     std::mutex requests_mutex_;
+    // Serializa consultas streaming antes del acceso al tokenizer/motor.
+    std::mutex streaming_execution_mutex_;
     std::unordered_map<uint64_t, std::shared_ptr<std::atomic<bool>>> active_cancel_flags_;
 
     // ------------------------------------------------------------------
@@ -144,7 +173,7 @@ private:
 
     // Generar respuesta (conocimiento general)
     QueryResult generate_response(const std::string& question,
-                                   const std::string& conversation_context);
+                                   const std::string& conversation_context, bool has_attachments);
 
     // Construir prompt con plantilla
     std::string build_prompt(const std::string& template_str,
@@ -162,8 +191,9 @@ private:
     ModelLifecycle          lifecycle_;                 // maquina de estados IDLE/LOADING/PROCESSING
 
     LLMConfig build_llm_config(const std::string& model_path, int gpu_layers_override = -1);
-    void ensure_model_loaded();   // carga el modelo si no esta cargado
-    void warmup_model();          // genera 1 token tras carga para compilar kernels CUDA
+    void ensure_model_loaded(const std::atomic<bool>* cancel = nullptr);   // carga el modelo si no esta cargado
+    bool warmup_model(const std::atomic<bool>* cancel = nullptr);
+    void save_verified_profile(const LLMConfig& config, const std::optional<json>& identity_before_load);          // genera 1 token tras carga para compilar kernels CUDA
     void start_idle_monitor();    // arranca el hilo monitor
     void stop_idle_monitor();     // para y une el hilo monitor
 };

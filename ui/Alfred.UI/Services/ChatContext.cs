@@ -12,14 +12,16 @@ public static class ChatContext
     public static string Draft
     {
         get { lock (_lock) return _draft; }
-        set { lock (_lock) _draft = value ?? ""; Changed?.Invoke(); }
+        set { lock (_lock) _draft = value ?? ""; NotifyChanged(); }
     }
 
     public static string? ConversationId
     {
         get { lock (_lock) return _conversationId; }
-        set { lock (_lock) _conversationId = value; Changed?.Invoke(); }
+        set { lock (_lock) _conversationId = value; NotifyChanged(); }
     }
 
     public static event Action? Changed;
+
+    internal static void NotifyChanged() => Changed?.Invoke();
 }

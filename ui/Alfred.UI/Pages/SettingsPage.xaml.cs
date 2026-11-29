@@ -1,8 +1,11 @@
 using Alfred.UI.Services;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Navigation;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.Storage;
 using Windows.Storage.Pickers;
@@ -13,14 +16,17 @@ public sealed partial class SettingsPage : Page
 {
     private AlfredApiClient? _api;
     private bool _isLoadingEncryption;
+    private bool _encryptionBusy;
+    private bool _lastEncryptionEnabled;
+    private bool _encryptionCanChange;
 
     public UiPreferences Prefs => UiPreferences.Instance;
 
     public SettingsPage()
     {
-        _suppressAppearanceEvents = true;
+        _suppressPreferenceEvents = true;
         InitializeComponent();
-        _suppressAppearanceEvents = false;
+        _suppressPreferenceEvents = false;
     }
 
     protected override async void OnNavigatedTo(NavigationEventArgs e)
@@ -28,22 +34,25 @@ public sealed partial class SettingsPage : Page
         base.OnNavigatedTo(e);
         if (e.Parameter is AlfredApiClient api)
             _api = api;
-        LoadAppearanceSettings();
+        LoadUiPreferences();
+        await LoadEncryptionStatus();
         await LoadAllSettings();
     }
 
     // ========================================================================
-    // Apariencia
+    // Preferencias generales y de apariencia
     // ========================================================================
 
-    private bool _suppressAppearanceEvents;
+    private bool _suppressPreferenceEvents;
 
-    private void LoadAppearanceSettings()
+    private void LoadUiPreferences()
     {
-        var prefs = UiPreferences.Instance;
-        _suppressAppearanceEvents = true;
+        var prefs = Prefs;
+        _suppressPreferenceEvents = true;
         try
         {
+            SendShortcutCombo.SelectedIndex = prefs.SendWithCtrlEnter ? 1 : 0;
+
             // Tema
             for (int i = 0; i < ThemeCombo.Items.Count; i++)
             {
@@ -78,8 +87,14 @@ public sealed partial class SettingsPage : Page
         }
         finally
         {
-            _suppressAppearanceEvents = false;
+            _suppressPreferenceEvents = false;
         }
+    }
+
+    private void OnSendShortcutChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressPreferenceEvents || SendShortcutCombo.SelectedIndex < 0) return;
+        Prefs.SetSendWithCtrlEnter(SendShortcutCombo.SelectedIndex == 1);
     }
 
     private void BuildAccentSwatches()
@@ -90,25 +105,25 @@ public sealed partial class SettingsPage : Page
             var color = UiPreferences.TryParseHex(hex) ?? Microsoft.UI.Colors.Indigo;
             bool isSelected = string.Equals(hex, UiPreferences.Instance.AccentHex, StringComparison.OrdinalIgnoreCase);
 
-            var swatch = new Border
+            var swatch = new RadioButton
             {
-                Width = 28,
-                Height = 28,
-                CornerRadius = new Microsoft.UI.Xaml.CornerRadius(14),
-                Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(color),
-                BorderThickness = new Microsoft.UI.Xaml.Thickness(isSelected ? 3 : 0),
-                BorderBrush = ThemedBrushes.Get("AlfredSwatchBorder", Microsoft.UI.Colors.White, this),
-                Tag = hex
-            };
-            ToolTipService.SetToolTip(swatch, name);
-            swatch.PointerPressed += (s, _) =>
-            {
-                if (s is Border b && b.Tag is string h)
+                GroupName = "AccentColors",
+                IsChecked = isSelected,
+                MinWidth = 0,
+                Padding = new Thickness(0),
+                Content = new Border
                 {
-                    UiPreferences.Instance.SetAccent(h);
-                    BuildAccentSwatches();
+                    Width = 22,
+                    Height = 22,
+                    CornerRadius = new CornerRadius(11),
+                    Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(color),
+                    BorderThickness = new Thickness(1),
+                    BorderBrush = ThemedBrushes.Get("AlfredSwatchBorder", Microsoft.UI.Colors.White, this)
                 }
             };
+            ToolTipService.SetToolTip(swatch, name);
+            AutomationProperties.SetName(swatch, name);
+            swatch.Checked += (_, _) => UiPreferences.Instance.SetAccent(hex);
             items.Add(swatch);
         }
         AccentSwatches.ItemsSource = items;
@@ -116,7 +131,7 @@ public sealed partial class SettingsPage : Page
 
     private void OnThemeChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_suppressAppearanceEvents) return;
+        if (_suppressPreferenceEvents) return;
         if (ThemeCombo.SelectedItem is ComboBoxItem item
             && Enum.TryParse<AppTheme>(item.Tag?.ToString() ?? "System", out var t))
         {
@@ -126,7 +141,7 @@ public sealed partial class SettingsPage : Page
 
     private void OnDensityChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_suppressAppearanceEvents) return;
+        if (_suppressPreferenceEvents) return;
         if (DensityCombo.SelectedItem is ComboBoxItem item
             && Enum.TryParse<UiDensity>(item.Tag?.ToString() ?? "Comfortable", out var d))
         {
@@ -136,14 +151,14 @@ public sealed partial class SettingsPage : Page
 
     private void OnFontSizeChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
     {
-        if (_suppressAppearanceEvents) return;
+        if (_suppressPreferenceEvents) return;
         UiPreferences.Instance.SetFontSize(e.NewValue);
         FontSizeLabel.Text = $"{(int)e.NewValue} px";
     }
 
     private void OnAnimationsToggled(object sender, RoutedEventArgs e)
     {
-        if (_suppressAppearanceEvents) return;
+        if (_suppressPreferenceEvents) return;
         UiPreferences.Instance.SetAnimations(AnimationsToggle.IsOn);
     }
 
@@ -196,38 +211,61 @@ public sealed partial class SettingsPage : Page
             GpuStatusText.Text = "No se pudo obtener info de GPU";
         }
 
-        // Cargar estado de cifrado
-        await LoadEncryptionStatus();
     }
 
     private async Task LoadEncryptionStatus()
     {
-        if (_api == null) return;
-
-        _isLoadingEncryption = true;
-        try
-        {
-            var status = await _api.GetEncryptionStatusAsync();
-            if (status != null)
-            {
-                EncryptionToggle.IsOn = status.Enabled;
-                EncryptionStatusText.Text = status.Enabled ? "Habilitado" : "Deshabilitado";
-                EncryptionKeyText.Text = status.HasKey ? "Configurada" : "No configurada";
-            }
-            else
-            {
-                EncryptionStatusText.Text = "No disponible";
-                EncryptionKeyText.Text = "";
-            }
-        }
-        catch
-        {
-            EncryptionStatusText.Text = "Error al verificar";
-        }
+        if (_api == null || _encryptionBusy) return;
+        _encryptionBusy = true;
+        SetEncryptionControlsBusy(true);
+        try { await RefreshEncryptionStatusAsync(); }
         finally
         {
-            _isLoadingEncryption = false;
+            _encryptionBusy = false;
+            SetEncryptionControlsBusy(false);
         }
+    }
+
+    private async Task<bool> RefreshEncryptionStatusAsync()
+    {
+        var status = await _api!.GetEncryptionStatusAsync();
+        if (status == null)
+        {
+            EncryptionStatusText.Text = "No se pudo comprobar el estado del cifrado. Comprueba la conexión y vuelve a intentarlo.";
+            EncryptionKeyText.Text = "El estado de protección no está confirmado.";
+            _encryptionCanChange = false;
+            return false;
+        }
+
+        _lastEncryptionEnabled = status.Enabled;
+        _isLoadingEncryption = true;
+        EncryptionToggle.IsOn = status.Enabled;
+        _isLoadingEncryption = false;
+        _encryptionCanChange = status.Supported == true && (status.Status is "ready" or "disabled");
+        EncryptionStatusText.Text = status.Status switch
+        {
+            "ready" => "Cifrado activado y clave disponible.",
+            "disabled" => "Cifrado desactivado para registros nuevos.",
+            "missing_key" => "Protección configurada, pero falta la clave. El cifrado no está disponible.",
+            "invalid_key" => "Protección configurada, pero la clave no es válida. El cifrado no está disponible.",
+            "unsupported" => "El cifrado no es compatible con esta instalación.",
+            _ => "No se pudo confirmar el estado del cifrado."
+        };
+        EncryptionKeyText.Text = status.Status is "missing_key" or "invalid_key"
+            ? "Para recuperar el acceso, cierra Alfred, restaura el archivo original de clave en %APPDATA%\\Alfred\\data\\secret.key sin sobrescribir la copia original y reinicia Alfred. Después comprueba el estado de nuevo."
+            : "";
+        return true;
+    }
+
+    private void SetEncryptionControlsBusy(bool busy)
+    {
+        RetryEncryptionButton.IsEnabled = !busy;
+        EncryptionToggle.IsEnabled = !busy && _encryptionCanChange;
+    }
+
+    private async void OnRetryEncryptionStatus(object sender, RoutedEventArgs e)
+    {
+        await LoadEncryptionStatus();
     }
 
     // ========================================================================
@@ -243,12 +281,12 @@ public sealed partial class SettingsPage : Page
 
         try
         {
-            await SaveSettingAllowEmpty("user_name", UserNameBox.Text);
-            await SaveSettingAllowEmpty("user_age", UserAgeBox.Text);
-            await SaveSettingAllowEmpty("user_occupation", UserOccupationBox.Text);
-            await SaveSettingAllowEmpty("about_user", AboutUserBox.Text);
-
-            await ShowDialog("Perfil guardado", "Los cambios se aplicaron correctamente.");
+            await SaveSettingsAsync(_api, "Perfil guardado", [
+                ("user_name", UserNameBox.Text, "nombre"),
+                ("user_age", UserAgeBox.Text, "edad"),
+                ("user_occupation", UserOccupationBox.Text, "ocupación"),
+                ("about_user", AboutUserBox.Text, "acerca de ti")
+            ]);
         }
         catch (Exception ex)
         {
@@ -295,7 +333,11 @@ public sealed partial class SettingsPage : Page
             byte[] bytes = await ReadFileBytes(file);
             string base64 = Convert.ToBase64String(bytes);
 
-            await _api.SetUserSettingAsync("profile_picture", base64);
+            if (!await _api.SetUserSettingAsync("profile_picture", base64))
+            {
+                NotificationService.Instance.ShowWarning("Alfred no pudo confirmar el cambio de foto. Vuelve a intentarlo.");
+                return;
+            }
             await LoadProfilePicture(base64);
 
             NotificationService.Instance.ShowSuccess("Foto de perfil actualizada.");
@@ -312,7 +354,11 @@ public sealed partial class SettingsPage : Page
 
         try
         {
-            await _api.DeleteUserSettingAsync("profile_picture");
+            if (!await _api.DeleteUserSettingAsync("profile_picture"))
+            {
+                NotificationService.Instance.ShowWarning("Alfred no pudo confirmar que se quitó la foto. Vuelve a intentarlo.");
+                return;
+            }
             ProfilePicture.ProfilePicture = null;
             RemovePictureButton.Visibility = Visibility.Collapsed;
 
@@ -373,25 +419,16 @@ public sealed partial class SettingsPage : Page
 
         try
         {
-            string assistantName = AssistantNameBox.Text.Trim();
-            if (string.IsNullOrEmpty(assistantName)) assistantName = "Alfred";
-            await _api.SetUserSettingAsync("assistant_name", assistantName);
-
-            // Tono
-            if (ToneCombo.SelectedItem is ComboBoxItem toneItem)
+            string assistantName = string.IsNullOrWhiteSpace(AssistantNameBox.Text) ? "Alfred" : AssistantNameBox.Text;
+            var settings = new List<(string Key, string Value, string Label)>
             {
-                string tone = toneItem.Tag?.ToString() ?? "professional";
-                await _api.SetUserSettingAsync("response_tone", tone);
-            }
+                ("assistant_name", assistantName, "nombre del asistente"),
+                ("custom_instructions", CustomInstructionsBox.Text, "instrucciones")
+            };
+            if (ToneCombo.SelectedItem is ComboBoxItem toneItem)
+                settings.Add(("response_tone", toneItem.Tag?.ToString() ?? "professional", "tono"));
 
-            // Instrucciones personalizadas
-            string instructions = CustomInstructionsBox.Text.Trim();
-            if (!string.IsNullOrEmpty(instructions))
-                await _api.SetUserSettingAsync("custom_instructions", instructions);
-            else
-                await _api.DeleteUserSettingAsync("custom_instructions");
-
-            await ShowDialog("Personalizacion guardada", "La configuracion del asistente se actualizo correctamente.");
+            await SaveSettingsAsync(_api, "Personalización guardada", settings);
         }
         catch (Exception ex)
         {
@@ -410,31 +447,43 @@ public sealed partial class SettingsPage : Page
 
     private async void OnEncryptionToggled(object sender, RoutedEventArgs e)
     {
-        if (_api == null || _isLoadingEncryption) return;
-
-        bool enabled = EncryptionToggle.IsOn;
-
+        if (_api == null || _isLoadingEncryption || _encryptionBusy) return;
+        bool desired = EncryptionToggle.IsOn;
+        bool previous = _lastEncryptionEnabled;
+        _encryptionBusy = true;
+        SetEncryptionControlsBusy(true);
+        EncryptionStatusText.Text = desired ? "Activación de cifrado pendiente..." : "Desactivación de cifrado pendiente...";
         try
         {
-            bool success = await _api.SetupEncryptionAsync(enabled);
-            if (success)
-            {
-                await LoadEncryptionStatus();
-            }
-            else
+            bool success = await _api.SetupEncryptionAsync(desired);
+            if (!success)
             {
                 _isLoadingEncryption = true;
-                EncryptionToggle.IsOn = !enabled;
+                EncryptionToggle.IsOn = previous;
                 _isLoadingEncryption = false;
-                await ShowDialog("Error", "No se pudo cambiar el estado del cifrado.");
+                bool verified = await RefreshEncryptionStatusAsync();
+                await ShowDialog("No se pudo cambiar el cifrado", verified
+                    ? "El cambio no fue confirmado. Revisa el estado y la clave mostrados y vuelve a intentarlo."
+                    : "No se pudo contactar con el servicio o confirmar el cambio. Comprueba la conexión y vuelve a consultar el estado.");
+            }
+            else if (!await RefreshEncryptionStatusAsync())
+            {
+                await ShowDialog("Estado sin confirmar", "El servicio aceptó el cambio, pero no se pudo verificar. Comprueba de nuevo antes de confiar en el cifrado.");
             }
         }
-        catch (Exception ex)
+        catch
         {
             _isLoadingEncryption = true;
-            EncryptionToggle.IsOn = !enabled;
+            EncryptionToggle.IsOn = previous;
             _isLoadingEncryption = false;
-            await ShowDialog("Error", $"Error al configurar cifrado: {ex.Message}");
+            EncryptionStatusText.Text = "No se pudo confirmar el cambio ni el estado de protección.";
+            EncryptionKeyText.Text = "Comprueba la conexión y consulta de nuevo el estado.";
+            _encryptionCanChange = false;
+        }
+        finally
+        {
+            _encryptionBusy = false;
+            SetEncryptionControlsBusy(false);
         }
     }
 
@@ -442,15 +491,89 @@ public sealed partial class SettingsPage : Page
     // Helpers
     // ========================================================================
 
-    private async Task SaveSettingAllowEmpty(string key, string value)
+    private async Task SaveSettingsAsync(AlfredApiClient api, string successTitle,
+        IReadOnlyList<(string Key, string Value, string Label)> settings)
     {
-        if (_api == null) return;
-
-        string trimmed = value.Trim();
-        if (!string.IsNullOrEmpty(trimmed))
-            await _api.SetUserSettingAsync(key, trimmed);
+        var unconfirmed = new List<string>();
+        foreach (var (key, value, label) in settings)
+        {
+            string trimmed = value.Trim();
+            bool saved = trimmed.Length == 0
+                ? await api.DeleteUserSettingAsync(key) : await api.SetUserSettingAsync(key, trimmed);
+            if (!saved) unconfirmed.Add(label);
+        }
+        if (unconfirmed.Count == 0)
+            await ShowDialog(successTitle, "Alfred confirmó el guardado de todos los cambios.");
         else
-            await _api.DeleteUserSettingAsync(key);
+            await ShowDialog("Guardado sin confirmar",
+                $"Alfred no pudo confirmar estos campos ({string.Join(", ", unconfirmed)}). Tus valores siguen en pantalla. Puedes volver a guardar.");
+    }
+
+    private async void OnExportDiagnostic(object sender, RoutedEventArgs e)
+    {
+        if (_api == null || sender is not Button button) return;
+        button.IsEnabled = false;
+        try
+        {
+            var report = await _api.GetDiagnosticReportAsync();
+            if (!IsLoaded || XamlRoot == null) return;
+
+            var model = report["backend"]?["model"] as JsonObject;
+            var modelName = model?["name"]?.DeepClone();
+            model?.Remove("name");
+            var format = new JsonSerializerOptions(JsonSerializerOptions.Default) { WriteIndented = true };
+            var preview = new TextBox
+            {
+                Header = "Vista previa del archivo", IsReadOnly = true, AcceptsReturn = true,
+                TextWrapping = TextWrapping.Wrap, MaxHeight = 340, Text = report.ToJsonString(format)
+            };
+            var content = new StackPanel { Spacing = 8 };
+            if (report["backend"] == null)
+                content.Children.Add(new TextBlock
+                {
+                    Text = "El backend no respondió. El informe contiene los datos disponibles del escritorio.",
+                    TextWrapping = TextWrapping.Wrap
+                });
+            if (model != null && modelName != null)
+            {
+                var includeName = new CheckBox { Content = "Incluir nombre del modelo" };
+                includeName.Checked += (_, _) =>
+                {
+                    model["name"] = modelName.DeepClone();
+                    preview.Text = report.ToJsonString(format);
+                };
+                includeName.Unchecked += (_, _) =>
+                {
+                    model.Remove("name");
+                    preview.Text = report.ToJsonString(format);
+                };
+                content.Children.Add(includeName);
+            }
+            content.Children.Add(preview);
+            var dialog = new ContentDialog
+            {
+                Title = "Diagnóstico de Alfred", Content = content, XamlRoot = XamlRoot,
+                PrimaryButtonText = "Guardar archivo", CloseButtonText = "Cerrar", DefaultButton = ContentDialogButton.Close
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary || App.CurrentWindow is not { } window) return;
+
+            var picker = new FileSavePicker { SuggestedFileName = "alfred-diagnostico" };
+            picker.FileTypeChoices.Add("JSON", [".json"]);
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(window));
+            var file = await picker.PickSaveFileAsync();
+            if (file == null) return;
+            await FileIO.WriteTextAsync(file, preview.Text);
+            NotificationService.Instance.ShowSuccess("Diagnóstico guardado.");
+        }
+        catch
+        {
+            NotificationService.Instance.ShowError("No se pudo guardar el diagnóstico. Vuelve a intentarlo.");
+        }
+        finally
+        {
+            button.IsEnabled = true;
+            if (button.IsLoaded) button.Focus(FocusState.Programmatic);
+        }
     }
 
     private async Task ShowDialog(string title, string content)
