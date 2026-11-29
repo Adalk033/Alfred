@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="description"
         content="Alfred - Tu asistente personal con IA local, sin telemetría ni envío de prompts a la nube. Disponible para Windows.">
-    <meta name="keywords" content="IA local, asistente personal, privacidad, RAG, Windows">
+    <meta name="keywords" content="IA local, asistente personal, privacidad, GGUF, Windows">
     <title>Alfred - Asistente Personal con IA Local</title>
     <link rel="stylesheet" href="styles.css">
 </head>
@@ -72,8 +72,8 @@
                     Tu Asistente Personal con <span class="gradient-text">IA Local</span>
                 </h1>
                 <p class="hero-description">
-                    Alfred procesa tus documentos personales con inteligencia artificial directamente en tu computadora.
-                    Sin enviar datos a la nube. Sin suscripciones. Sin comprometer tu privacidad.
+                    Alfred genera respuestas en tu computadora con un modelo GGUF local. Puedes adjuntar archivos de
+                    texto o PDF con texto extraíble para una consulta.
                 </p>
                 <div class="hero-buttons">
                     <a href="#download" class="btn btn-primary">
@@ -93,7 +93,7 @@
                     </a>
                 </div>
                 <p class="version-info">
-                    <span class="version-badge">v0.3.0</span>
+                    <span class="version-badge">Versión beta</span>
                     <span class="separator">•</span>
                     <span>Requiere Windows 10 o superior</span>
                 </p>
@@ -190,7 +190,7 @@
                 <span class="section-badge">Características</span>
                 <h2 class="section-title">Potencia e Inteligencia en tu Escritorio</h2>
                 <p class="section-description">
-                    Todo lo que necesitas en un asistente con IA, sin comprometer tu privacidad
+                    Inferencia local y herramientas para conversar con tus propios archivos
                 </p>
             </div>
 
@@ -224,7 +224,7 @@
                                 stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
                         </svg>
                     </div>
-                    <h3 class="feature-title">Privacidad Total</h3>
+                    <h3 class="feature-title">Procesamiento local</h3>
                     <p class="feature-description">
                         Tus prompts, respuestas y archivos no se envían a una IA remota. El cifrado AES-256-GCM
                         opcional protege determinados datos nuevos cuando el build incluye OpenSSL.
@@ -245,8 +245,8 @@
                     </div>
                     <h3 class="feature-title">Soporte de PDFs</h3>
                     <p class="feature-description">
-                        Extrae y consulta el contenido de tus archivos PDF con PDFium. Adjunta documentos directamente
-                        en la conversación.
+                        Extrae texto de archivos PDF mediante PDFium y úsalo en el turno actual. Los PDF escaneados
+                        sin texto extraíble requieren reconocimiento de texto (OCR) previo.
                     </p>
                 </div>
 
@@ -259,8 +259,8 @@
                     </div>
                     <h3 class="feature-title">Aceleración GPU</h3>
                     <p class="feature-description">
-                        Soporte nativo NVIDIA CUDA (Turing, Ampere, Ada) con llama.cpp. Inferencia rápida sin capas
-                        intermedias ni configuración adicional.
+                        La variante CUDA está pensada para GPU NVIDIA compatibles; la variante CPU no requiere GPU.
+                        Consulta las notas de cada versión y el controlador necesario antes de elegir.
                     </p>
                 </div>
 
@@ -297,8 +297,11 @@
                     </div>
                     <h3 class="feature-title">Archivos Adjuntos</h3>
                     <p class="feature-description">
-                        Extrae texto de PDFs con PDFium y usa archivos de texto, Markdown, JSON, CSV y otros formatos
-                        basados en texto como contexto de una conversación.
+                        Adjunta hasta cinco archivos de texto o PDF con texto extraíble. Cada archivo fuente admite hasta
+                        25 MiB y el texto conjunto hasta 40 MiB UTF-8; también debe caber en el contexto del modelo.
+                            El texto de los adjuntos se usa en el turno actual. Puedes consultar fragmentos con referencias
+                            locales y elegir si quieres guardar los nombres de archivo en el historial.
+                        Para documentos Office, exporta a texto o a PDF con texto.
                     </p>
                 </div>
             </div>
@@ -313,9 +316,8 @@
                     <span class="section-badge">Privacidad</span>
                     <h2 class="section-title">Tus Datos, Solo Tuyos</h2>
                     <p class="privacy-description">
-                        A diferencia de otros asistentes con IA, Alfred no requiere conexión a internet para funcionar.
-                        La inferencia se procesa localmente; solo la búsqueda y descarga de modelos desde Hugging Face
-                        requiere red.
+                        Con un GGUF local seleccionado, la inferencia se ejecuta sin conexión. Buscar, consultar o
+                        descargar modelos desde Hugging Face requiere red y es una acción elegida por el usuario.
                     </p>
                     <ul class="privacy-list">
                         <li>
@@ -436,9 +438,10 @@
                         <h3>Hardware</h3>
                     </div>
                     <ul class="requirement-list">
+                        <li>Procesador x64 con AVX2 para ambas versiones</li>
                         <li>RAM suficiente para el modelo GGUF seleccionado</li>
                         <li>Almacenamiento según el tamaño del modelo y su cuantización</li>
-                        <li>GPU: NVIDIA RTX 20xx+ para la versión CUDA (opcional)</li>
+                        <li>GPU NVIDIA y controlador compatibles con la versión CUDA elegida (opcional)</li>
                     </ul>
                 </div>
 
@@ -457,7 +460,7 @@
                     </div>
                     <ul class="requirement-list">
                         <li>Modelo GGUF compatible (formato llama.cpp)</li>
-                        <li>Descarga directa o copia manual en AppData\Roaming\Alfred\models</li>
+                        <li>Importa un GGUF local o descárgalo desde la pantalla Modelos</li>
                         <li>No se incluye en el instalador</li>
                     </ul>
                 </div>
@@ -474,8 +477,8 @@
                 </svg>
                 <p>
                     <strong>Nota:</strong> Alfred no requiere Ollama ni Python. Solo necesitas un modelo en formato
-                    GGUF. Puedes buscarlo y descargarlo desde la pantalla Modelos o copiar un archivo local en
-                    <code>%APPDATA%\Alfred\models\</code>; después, la inferencia funciona offline.
+                    GGUF. En Modelos puedes importar uno local o consultar las opciones antes de descargar. Una vez
+                    seleccionado, la inferencia funciona sin conexión.
                 </p>
             </div>
         </div>
@@ -501,10 +504,14 @@
                     </div>
                     <div class="warning-content">
                         <h4>¿Qué versión elegir?</h4>
+                        <p>Los flujos de empaquetado generan nombres como <code>Alfred-vX.X.X-win-x64-setup.exe</code>
+                            y <code>Alfred-vX.X.X-win-x64.zip</code> para CUDA, y <code>Alfred-vX.X.X-cpu-win-x64-setup.exe</code>
+                            y <code>Alfred-vX.X.X-win-x64-cpu.zip</code> para CPU. Comprueba cuáles están disponibles en la versión publicada.</p>
                         <p>
-                            Si tienes una GPU <strong>NVIDIA (RTX 20xx o superior)</strong>, descarga la versión GPU
-                            para inferencia acelerada con CUDA. Si no tienes GPU NVIDIA o no estás seguro,
-                            descarga la versión <strong>CPU</strong> para Windows x64.
+                            Elige la versión <strong>GPU</strong> si las notas de la versión incluyen la arquitectura de tu NVIDIA.
+                            La versión <strong>CPU</strong> ejecuta modelos en un procesador x64 con AVX2 sin requerir GPU NVIDIA.
+                            La configuración de compilación CUDA incluye arquitecturas seleccionadas; la ejecución real debe
+                            verificarse con el equipo y controlador concretos.
                         </p>
                     </div>
                 </div>
@@ -516,7 +523,7 @@
                         <div class="download-header">
                             <div>
                                 <h3>Alfred — GPU (CUDA)</h3>
-                                <p class="download-version">v0.3.0 • NVIDIA RTX 20xx+ • Windows 10+</p>
+                                <p class="download-version">NVIDIA CUDA • Windows x64</p>
                             </div>
                         </div>
                         <div class="download-details">
@@ -525,11 +532,11 @@
                                 <span class="detail-value">NVIDIA CUDA</span>
                             </div>
                             <div class="detail-item">
-                                <span class="detail-label">Recomendado para</span>
-                                <span class="detail-value">RTX 20xx / 30xx / 40xx</span>
+                                <span class="detail-label">Compatibilidad GPU</span>
+                                <span class="detail-value">Consulta las notas de la versión</span>
                             </div>
                         </div>
-                        <a href="https://github.com/Adalk033/Alfred/releases/latest" target="_blank" rel="noopener"
+                        <a href="https://github.com/Adalk033/Alfred/releases" target="_blank" rel="noopener"
                             class="btn btn-primary btn-large">
                             <svg class="btn-icon" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                                 <path
@@ -541,7 +548,7 @@
                                 <path d="M12 15V3" stroke="currentColor" stroke-width="2" stroke-linecap="round"
                                     stroke-linejoin="round" />
                             </svg>
-                            Descargar versión GPU
+                            Ver versiones para GPU
                         </a>
                     </div>
 
@@ -549,7 +556,7 @@
                         <div class="download-header">
                             <div>
                                 <h3>Alfred — CPU</h3>
-                                <p class="download-version">v0.3.0 • Sin GPU requerida • Windows 10+</p>
+                                <p class="download-version">Sin GPU requerida • Windows x64</p>
                             </div>
                         </div>
                         <div class="download-details">
@@ -562,7 +569,7 @@
                                 <span class="detail-value">Windows x64</span>
                             </div>
                         </div>
-                        <a href="https://github.com/Adalk033/Alfred/releases/latest" target="_blank" rel="noopener"
+                        <a href="https://github.com/Adalk033/Alfred/releases" target="_blank" rel="noopener"
                             class="btn btn-secondary btn-large">
                             <svg class="btn-icon" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                                 <path
@@ -574,7 +581,7 @@
                                 <path d="M12 15V3" stroke="currentColor" stroke-width="2" stroke-linecap="round"
                                     stroke-linejoin="round" />
                             </svg>
-                            Descargar versión CPU
+                            Ver versiones para CPU
                         </a>
                     </div>
 
@@ -587,28 +594,28 @@
                             <div class="step-number">1</div>
                             <div class="step-content">
                                 <h4>Instala Alfred</h4>
-                                <p>Ejecuta el instalador correspondiente a GPU o CPU, o extrae el ZIP portable</p>
+                                <p>Consulta los archivos publicados para tu versión y elige instalador o ZIP portable para CPU o CUDA.</p>
                             </div>
                         </div>
                         <div class="step">
                             <div class="step-number">2</div>
                             <div class="step-content">
                                 <h4>Abre Modelos</h4>
-                                <p>Busca un repositorio GGUF de Hugging Face o copia un GGUF en la carpeta de modelos</p>
+                                <p>Abre Configurar Alfred o Modelos y elige importar un GGUF local o consultar las opciones disponibles.</p>
                             </div>
                         </div>
                         <div class="step">
                             <div class="step-number">3</div>
                             <div class="step-content">
-                                <h4>Descarga y selecciona</h4>
-                                <p>Elige una cuantización adecuada para tu RAM o VRAM y selecciona el modelo</p>
+                                <h4>Revisa y selecciona</h4>
+                                <p>Revisa tamaño, licencia, origen y estimación; descarga si eliges Hugging Face y carga el modelo.</p>
                             </div>
                         </div>
                         <div class="step">
                             <div class="step-number">4</div>
                             <div class="step-content">
                                 <h4>¡Listo!</h4>
-                                <p>El modelo se carga al primer mensaje y la inferencia se realiza localmente</p>
+                                <p>Vuelve al chat para conversar. La inferencia se realiza localmente.</p>
                             </div>
                         </div>
                     </div>
@@ -618,7 +625,7 @@
     </section>
 
     <!-- FAQ Section -->
-    <section class="faq">
+    <section id="faq" class="faq">
         <div class="container">
             <div class="section-header">
                 <span class="section-badge">FAQ</span>
@@ -654,16 +661,17 @@
                 <div class="faq-item">
                     <h3 class="faq-question">¿Puedo usar mi GPU?</h3>
                     <p class="faq-answer">
-                        Sí, si tienes una GPU NVIDIA (Turing RTX 20xx o superior), descarga la versión GPU. Alfred
-                        usa CUDA nativo para acelerar la inferencia significativamente.
+                        La versión GPU usa CUDA cuando la arquitectura y el controlador son compatibles. Revisa las notas
+                        de la versión que vas a instalar. El modelo también necesita memoria suficiente para cargarse.
                     </p>
                 </div>
 
                 <div class="faq-item">
                     <h3 class="faq-question">¿Qué formatos de documentos soporta?</h3>
                     <p class="faq-answer">
-                        Alfred extrae texto de PDFs mediante PDFium y puede adjuntar formatos basados en texto como TXT,
-                        Markdown, JSON, XML, CSV, HTML, YAML y logs.
+                        Alfred extrae solo texto de PDF y admite archivos de texto como TXT, Markdown, JSON, XML y CSV.
+                        Los PDF escaneados sin texto requieren OCR previo. Para Office, exporta el documento a texto o a
+                        PDF con texto. El adjunto se usa en el turno actual y debe caber en el contexto del modelo.
                     </p>
                 </div>
 
