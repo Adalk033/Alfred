@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace Alfred.UI.Models;
@@ -17,24 +18,44 @@ public sealed class HealthResponse
 
 public sealed class QueryRequest
 {
+    [JsonPropertyName("history_prefix")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<HistoryMessage>? HistoryPrefix { get; set; }
+
+    [JsonPropertyName("expected_revision")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ExpectedRevision { get; set; }
+
     [JsonPropertyName("question")]
     public string Question { get; set; } = "";
 }
 
 /// <summary>
-/// Request que incluye archivos adjuntos (PDF, DOCX, etc.) como contenido inline.
+/// Consulta con texto de archivos adjuntos.
 /// </summary>
 public sealed class QueryWithAttachmentRequest
 {
+    [JsonPropertyName("history_prefix")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<HistoryMessage>? HistoryPrefix { get; set; }
+
+    [JsonPropertyName("expected_revision")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ExpectedRevision { get; set; }
+
     [JsonPropertyName("question")]
     public string Question { get; set; } = "";
 
     [JsonPropertyName("attached_files")]
     public List<AttachedFileData>? AttachedFiles { get; set; }
+
+    [JsonPropertyName("remember_attachment_names")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool RememberAttachmentNames { get; set; }
 }
 
 /// <summary>
-/// Archivo adjunto con nombre y contenido (texto plano o base64 para binarios).
+/// Nombre del archivo y texto que se incorporará a la consulta.
 /// </summary>
 public sealed class AttachedFileData
 {
@@ -47,6 +68,27 @@ public sealed class AttachedFileData
 
 public sealed class QueryResponse
 {
+    [JsonPropertyName("status")]
+    public string? Status { get; set; }
+
+    [JsonPropertyName("error_code")]
+    public string? ErrorCode { get; set; }
+
+    [JsonPropertyName("error")]
+    public string? ErrorMessage { get; set; }
+
+    [JsonPropertyName("user_turn_saved")]
+    public bool? UserTurnSaved { get; set; }
+
+    [JsonPropertyName("attachment_names_saved")]
+    public bool? AttachmentNamesSaved { get; set; }
+
+    [JsonIgnore]
+    public bool RevisionConflict { get; set; }
+
+    [JsonPropertyName("revision")]
+    public long? Revision { get; set; }
+
     [JsonPropertyName("answer")]
     public string Answer { get; set; } = "";
 
@@ -58,6 +100,9 @@ public sealed class QueryResponse
 
     [JsonPropertyName("time_ms")]
     public double TimeMs { get; set; }
+
+    [JsonPropertyName("metrics")]
+    public JsonElement Metrics { get; set; }
 
     [JsonPropertyName("conversation_id")]
     public string? ConversationId { get; set; }
@@ -91,10 +136,16 @@ public sealed class ConversationMessage
 
     [JsonPropertyName("timestamp")]
     public string Timestamp { get; set; } = "";
+
+    [JsonPropertyName("attachment_names")]
+    public List<string>? AttachmentNames { get; set; }
 }
 
 public sealed class ConversationDetail
 {
+    [JsonPropertyName("revision")]
+    public long? Revision { get; set; }
+
     [JsonPropertyName("id")]
     public string Id { get; set; } = "";
 
@@ -134,17 +185,71 @@ public sealed class ModelInfo
     [JsonPropertyName("size_gb")]
     public double SizeGb { get; set; }
 
-    // Recomendacion segun VRAM detectada (calculada en el cliente). No viene
-    // del backend; se rellena en ModelsPage tras consultar el estado de GPU.
-    [JsonIgnore]
-    public string VramFit { get; set; } = "";
+    [JsonPropertyName("estimate")]
+    public ModelEstimate? Estimate { get; set; }
 
     [JsonIgnore]
-    public bool HasVramFit => !string.IsNullOrEmpty(VramFit);
+    public string EstimateDescription => ModelEstimate.Describe(Estimate);
+
+}
+
+public sealed class ModelEstimate
+{
+    [JsonPropertyName("assessment")]
+    public string Assessment { get; set; } = "unknown";
+    [JsonPropertyName("mode")]
+    public string Mode { get; set; } = "unknown";
+    [JsonPropertyName("estimated_memory_bytes")]
+    public long? EstimatedMemoryBytes { get; set; }
+    [JsonPropertyName("reason_codes")]
+    public List<string> ReasonCodes { get; set; } = [];
+
+    public static string Describe(ModelEstimate? estimate)
+    {
+        if (estimate == null) return "Estimación no disponible.";
+        string assessment = estimate.Assessment switch
+        {
+            "likely_fits" => "probablemente compatible",
+            "tight" => "recursos ajustados",
+            "unlikely" => "poco probable que quepa",
+            _ => "compatibilidad desconocida"
+        };
+        string mode = estimate.Mode switch
+        {
+            "gpu" => "GPU",
+            "cpu" => "CPU y RAM",
+            "mixed" => "GPU y RAM",
+            _ => "modo desconocido"
+        };
+        string memory = estimate.EstimatedMemoryBytes is > 0
+            ? $"; memoria estimada: {estimate.EstimatedMemoryBytes.Value / 1073741824.0:F1} GiB" : "";
+        var limitations = new List<string>();
+        var reasons = estimate.ReasonCodes ?? [];
+        if (reasons.Contains("model_or_context_unknown")) limitations.Add("faltan datos del modelo o contexto");
+        if (reasons.Contains("estimate_overflow")) limitations.Add("no se pudo calcular la memoria");
+        if (reasons.Contains("ram_unknown") || reasons.Contains("ram_unknown_for_mixed")) limitations.Add("RAM disponible desconocida");
+        if (reasons.Contains("gpu_memory_or_device_unknown")) limitations.Add("memoria GPU desconocida");
+        string detail = limitations.Count > 0 ? " " + string.Join("; ", limitations) + "." : "";
+        return $"Estimación: {assessment} ({mode}{memory}). No es una garantía.{detail}";
+    }
+}
+
+public sealed class ModelEstimateResponse
+{
+    [JsonPropertyName("estimate")]
+    public ModelEstimate? Estimate { get; set; }
+    [JsonPropertyName("hardware")]
+    public AutoTuneHardwareInfo? Hardware { get; set; }
 }
 
 public sealed class ModelStatus
 {
+    [JsonPropertyName("model_configured")]
+    public bool? ModelConfigured { get; set; }
+
+    [JsonPropertyName("runtime")]
+    public ModelRuntime? Runtime { get; set; }
+
     [JsonPropertyName("llm_loaded")]
     public bool LlmLoaded { get; set; }
 
@@ -153,6 +258,24 @@ public sealed class ModelStatus
 
     [JsonPropertyName("models_dir")]
     public string? ModelsDir { get; set; }
+}
+
+public sealed class ModelRuntime
+{
+    [JsonPropertyName("n_ctx")]
+    public int? NCtx { get; set; }
+    [JsonPropertyName("n_batch")]
+    public int? NBatch { get; set; }
+    [JsonPropertyName("n_ubatch")]
+    public int? NUbatch { get; set; }
+    [JsonPropertyName("gpu_layers_requested")]
+    public int? GpuLayersRequested { get; set; }
+    [JsonPropertyName("gpu_layers_estimated")]
+    public int? GpuLayersEstimated { get; set; }
+    [JsonPropertyName("mode")]
+    public string? Mode { get; set; }
+    [JsonPropertyName("fallback_reason")]
+    public string? FallbackReason { get; set; }
 }
 
 public sealed class GpuStatus
@@ -190,6 +313,12 @@ public sealed class SettingItem
 
 public sealed class EncryptionStatus
 {
+    [JsonPropertyName("supported")]
+    public bool? Supported { get; set; }
+
+    [JsonPropertyName("status")]
+    public string? Status { get; set; }
+
     [JsonPropertyName("enabled")]
     public bool Enabled { get; set; }
 
@@ -273,8 +402,34 @@ public sealed class ModelConfigSaveResponse
     public bool NeedsReload { get; set; }
 }
 
+public sealed class VerifiedModelProfileResponse
+{
+    [JsonPropertyName("profile")]
+    public VerifiedModelProfile? Profile { get; set; }
+}
+
+public sealed class VerifiedModelProfile
+{
+    [JsonPropertyName("schema_version")]
+    public int SchemaVersion { get; set; }
+
+    [JsonPropertyName("settings")]
+    public ModelConfig? Settings { get; set; }
+}
+
 public sealed class AutoTuneHardwareInfo
 {
+    [JsonPropertyName("gpu_count")]
+    public int? GpuCount { get; set; }
+    [JsonPropertyName("gpu_total_bytes")]
+    public long? GpuTotalBytes { get; set; }
+    [JsonPropertyName("gpu_free_bytes")]
+    public long? GpuFreeBytes { get; set; }
+    [JsonPropertyName("ram_total_bytes")]
+    public long? RamTotalBytes { get; set; }
+    [JsonPropertyName("ram_available_bytes")]
+    public long? RamAvailableBytes { get; set; }
+
     [JsonPropertyName("gpu_available")]
     public bool GpuAvailable { get; set; }
 
@@ -296,6 +451,9 @@ public sealed class AutoTuneHardwareInfo
 
 public sealed class AutoTuneResult
 {
+    [JsonPropertyName("estimate")]
+    public ModelEstimate? Estimate { get; set; }
+
     [JsonPropertyName("n_ctx")]
     public int NCtx { get; set; }
 
@@ -368,8 +526,14 @@ public sealed class TokenBudget
     [JsonPropertyName("tokens_reservados_para_respuesta")]
     public int TokensReservadosParaRespuesta { get; set; }
 
+    [JsonPropertyName("tokenizer_disponible")]
+    public bool? TokenizerDisponible { get; set; }
+
     [JsonPropertyName("porcentaje_usado")]
     public double PorcentajeUsado { get; set; }
+
+    [JsonPropertyName("adjuntos_exceden_contexto")]
+    public bool? AdjuntosExcedenContexto { get; set; }
 
     [JsonPropertyName("breakdown")]
     public TokenBreakdown Breakdown { get; set; } = new();
@@ -391,4 +555,31 @@ public sealed class PdfExtractResponse
 
     [JsonPropertyName("text")]
     public string Text { get; set; } = "";
+
+    [JsonPropertyName("chunks")]
+    public List<PdfExtractChunk> Chunks { get; set; } = [];
+}
+
+public sealed class PdfExtractChunk
+{
+    [JsonPropertyName("page_start")]
+    public int PageStart { get; set; }
+
+    [JsonPropertyName("page_end")]
+    public int PageEnd { get; set; }
+
+    [JsonPropertyName("text")]
+    public string Text { get; set; } = "";
+}
+
+public sealed class HistoryMessage
+{
+    [JsonPropertyName("role")]
+    public string Role { get; set; } = "";
+    [JsonPropertyName("content")]
+    public string Content { get; set; } = "";
+
+    [JsonPropertyName("attachment_names")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? AttachmentNames { get; set; }
 }

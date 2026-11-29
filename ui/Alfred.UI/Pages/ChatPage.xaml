@@ -27,9 +27,17 @@
 
         <!-- InfoBar local (no tapa los mensajes) -->
         <InfoBar x:Name="NotificationBar" Grid.Row="0"
-                 IsOpen="False" IsClosable="True"
+                 IsOpen="False" IsClosable="True" AutomationProperties.LiveSetting="Polite"
                  HorizontalAlignment="Stretch"
                  Margin="24,8,24,0" />
+
+        <InfoBar x:Name="SetupInfoBar" Grid.Row="0" IsOpen="False" IsClosable="False"
+                 Title="Prepara Alfred" Message="Necesitas elegir un modelo para empezar a conversar."
+                 Severity="Informational" Margin="24,8,24,0">
+            <InfoBar.ActionButton>
+                <Button Content="Configurar Alfred" Click="OnConfigureAlfred" />
+            </InfoBar.ActionButton>
+        </InfoBar>
 
         <!-- Barra de busqueda local (Ctrl+F) -->
         <Border x:Name="SearchBar" Grid.Row="0"
@@ -40,8 +48,7 @@
                 CornerRadius="8"
                 Padding="8,6"
                 Margin="24,8,24,0"
-                HorizontalAlignment="Right"
-                MinWidth="380">
+                HorizontalAlignment="Stretch">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
@@ -115,18 +122,18 @@
                        FontSize="{x:Bind Prefs.PageTitleFontSize, Mode=OneWay}"
                        FontWeight="Bold"
                        HorizontalAlignment="Center"
-                       Foreground="{StaticResource AlfredAccent}" />
-            <TextBlock Text="Asistente IA local con privacidad total"
+                       Foreground="{ThemeResource AlfredAccent}" />
+            <TextBlock Text="Las respuestas se generan localmente"
                        FontSize="{x:Bind Prefs.BodyFontSize, Mode=OneWay}"
                        HorizontalAlignment="Center"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="16" Margin="0,16,0,0">
+            <StackPanel Orientation="Vertical" HorizontalAlignment="Center" Spacing="12" Margin="0,16,0,0">
                 <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                         CornerRadius="8"
                         Padding="{x:Bind Prefs.CardPadding, Mode=OneWay}"
-                        MinWidth="150">
+                        >
                     <StackPanel Spacing="4">
-                        <FontIcon Glyph="&#xE8BD;" FontSize="20" Foreground="{StaticResource AlfredAccent}" />
+                        <FontIcon Glyph="&#xE8BD;" FontSize="20" Foreground="{ThemeResource AlfredAccent}" />
                         <TextBlock Text="Respuestas Inteligentes" FontWeight="SemiBold"
                                    FontSize="{x:Bind Prefs.SmallFontSize, Mode=OneWay}" />
                         <TextBlock Text="Precision con contexto local"
@@ -137,12 +144,12 @@
                 <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                         CornerRadius="8"
                         Padding="{x:Bind Prefs.CardPadding, Mode=OneWay}"
-                        MinWidth="150">
+                        >
                     <StackPanel Spacing="4">
-                        <FontIcon Glyph="&#xE7BA;" FontSize="20" Foreground="{StaticResource AlfredAccent}" />
+                        <FontIcon Glyph="&#xE7BA;" FontSize="20" Foreground="{ThemeResource AlfredAccent}" />
                         <TextBlock Text="Adjuntar Archivos" FontWeight="SemiBold"
                                    FontSize="{x:Bind Prefs.SmallFontSize, Mode=OneWay}" />
-                        <TextBlock Text="PDF, DOCX, TXT y mas"
+                        <TextBlock Text="PDF con texto y archivos de texto"
                                    FontSize="{x:Bind Prefs.TinyFontSize, Mode=OneWay}"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
                     </StackPanel>
@@ -163,9 +170,9 @@
                     Visibility="Collapsed" HorizontalAlignment="Left" MaxWidth="420">
                 <StackPanel Orientation="Horizontal" Spacing="10">
                     <ProgressRing IsActive="True" Width="16" Height="16"
-                                  Foreground="{StaticResource AlfredAccent}" />
+                                  Foreground="{ThemeResource AlfredAccent}" />
                     <StackPanel Spacing="0">
-                        <TextBlock x:Name="LoadingText" Text="Alfred está pensando..." FontSize="12"
+                        <TextBlock x:Name="LoadingText" Text="Alfred está pensando..." FontSize="12" AutomationProperties.LiveSetting="Polite"
                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                         <TextBlock x:Name="LoadingHint" FontSize="11"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
@@ -179,6 +186,7 @@
                     Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                     CornerRadius="8" Padding="12,8"
                     Visibility="Collapsed">
+                <StackPanel Spacing="6">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -198,6 +206,16 @@
                         <FontIcon Glyph="&#xE711;" FontSize="12" />
                     </Button>
                 </Grid>
+                <CheckBox x:Name="RememberAttachmentNamesCheckBox" IsChecked="False">
+                    <TextBlock Text="Recordar los nombres de este turno" TextWrapping="Wrap" />
+                </CheckBox>
+                <CheckBox x:Name="DocumentSourcesCheckBox" IsChecked="False"
+                          Checked="OnDocumentSourcesChanged" Unchecked="OnDocumentSourcesChanged">
+                    <TextBlock Text="Usar hasta cuatro fragmentos por archivo y mostrar sus referencias" TextWrapping="Wrap" />
+                </CheckBox>
+                <TextBlock Text="El texto se usa en este turno. Vuelve a adjuntar el archivo para usarlo en otra pregunta."
+                           TextWrapping="Wrap" FontSize="12" />
+                </StackPanel>
             </Border>
         </StackPanel>
 
@@ -214,7 +232,7 @@
                         VerticalAlignment="Bottom" Margin="0,0,4,0">
                 <Button x:Name="AttachButton"
                         Click="OnAttachFile"
-                        ToolTipService.ToolTip="Adjuntar archivo (PDF, DOCX, TXT, etc.)" AutomationProperties.Name="Adjuntar archivo"
+                        ToolTipService.ToolTip="Adjuntar PDF con texto o archivo de texto" AutomationProperties.Name="Adjuntar archivo"
                         Width="38" Height="38">
                     <FontIcon Glyph="&#xE723;" FontSize="16" />
                 </Button>
@@ -228,12 +246,12 @@
             </StackPanel>
 
             <TextBox x:Name="InputBox" Grid.Column="1"
-                     PlaceholderText="Escribe tu pregunta... (Shift+Enter para nueva linea)"
+                     PlaceholderText="{x:Bind Prefs.ChatInputPlaceholder, Mode=OneWay}"
                      FontSize="{x:Bind Prefs.BodyFontSize, Mode=OneWay}"
                      AcceptsReturn="True"
                      MaxHeight="160"
                      TextWrapping="Wrap"
-                     KeyDown="OnInputKeyDown"
+                     PreviewKeyDown="OnInputPreviewKeyDown"
                      TextChanged="OnInputTextChanged"
                      AllowDrop="True"
                      DragOver="OnDragOver"
@@ -245,7 +263,8 @@
                     Click="OnSendClick" Margin="8,0,0,0"
                     VerticalAlignment="Bottom" Width="38" Height="38"
                     IsEnabled="False"
-                    ToolTipService.ToolTip="Enviar" AutomationProperties.Name="Enviar mensaje">
+                    ToolTipService.ToolTip="{x:Bind Prefs.SendMessageToolTip, Mode=OneWay}"
+                    AutomationProperties.Name="Enviar mensaje">
                 <FontIcon Glyph="&#xE724;" FontSize="16" />
             </Button>
 

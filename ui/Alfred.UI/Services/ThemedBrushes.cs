@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 
 namespace Alfred.UI.Services;
 
@@ -12,6 +13,8 @@ namespace Alfred.UI.Services;
 /// </summary>
 public static class ThemedBrushes
 {
+    private static readonly AccessibilitySettings Accessibility = new();
+
     /// <summary>
     /// Resuelve un brush por clave. Si <paramref name="hint"/> está rooteado
     /// en el visual tree, se usa su ActualTheme; si no, se cae al RequestedTheme
@@ -20,7 +23,8 @@ public static class ThemedBrushes
     public static Brush Get(string key, Color fallback, FrameworkElement? hint = null)
     {
         var theme = ResolveTheme(hint);
-        string themeName = theme == ElementTheme.Light ? "Light" : "Dark";
+        string themeName = Accessibility.HighContrast ? "HighContrast" :
+            theme == ElementTheme.Light ? "Light" : "Dark";
 
         // 1) ThemeDictionaries directos en Application.Resources (los nuestros)
         if (Application.Current.Resources.ThemeDictionaries.TryGetValue(themeName, out var rdObj)

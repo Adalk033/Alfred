@@ -1,6 +1,8 @@
 using System.Net.Http.Json;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Alfred.UI.Models;
 
 namespace Alfred.UI.Services;
@@ -12,6 +14,7 @@ public sealed partial class AlfredApiClient : IDisposable
 {
     private readonly HttpClient _http;
     private readonly string _baseUrl;
+    private object? _lastQueryDiagnostic;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true
@@ -37,25 +40,119 @@ public sealed partial class AlfredApiClient : IDisposable
 
     public async Task<bool> IsHealthyAsync()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        try
-        {
-            using var response = await _http.GetAsync("/health", cts.Token);
-            return response.IsSuccessStatusCode;
-        }
-        catch (OperationCanceledException)
-        {
-            return false;
-        }
-        catch
-        {
-            return false;
-        }
+        var health = await GetHealthAsync();
+        return health?.Status == "healthy";
     }
 
     public async Task<HealthResponse?> GetHealthAsync()
     {
         return await GetAsync<HealthResponse>("/health", 5);
+    }
+
+    public async Task<JsonObject> GetDiagnosticReportAsync()
+    {
+        var backend = await GetAsync<JsonElement>("/diagnostics/report", 5);
+        return new JsonObject
+        {
+            ["report_version"] = 1,
+            ["desktop"] = new JsonObject
+            {
+                ["architecture"] = RuntimeInformation.ProcessArchitecture.ToString(),
+                ["logical_processors"] = Environment.ProcessorCount
+            },
+            ["backend"] = FilterDiagnosticBackend(backend),
+            ["last_desktop_query"] = JsonSerializer.SerializeToNode(Volatile.Read(ref _lastQueryDiagnostic))
+        };
+    }
+
+    private static JsonObject? FilterDiagnosticBackend(JsonElement source)
+    {
+        if (source.ValueKind != JsonValueKind.Object) return null;
+
+        var backend = DiagnosticValues(source, "cpu_logical_threads");
+        string? version = DiagnosticLabel(source, "version");
+        if (Version.TryParse(version, out var parsedVersion)) backend["version"] = parsedVersion.ToString();
+        string? variant = DiagnosticLabel(source, "variant");
+        if (variant is "cpu" or "cuda") backend["variant"] = variant;
+
+        if (source.TryGetProperty("gpu", out var gpu) && gpu.ValueKind == JsonValueKind.Object)
+        {
+            var gpuSummary = DiagnosticValues(gpu, "available", "device_count", "total_vram_bytes", "free_vram_bytes");
+            gpuSummary["device_name"] = DiagnosticLabel(gpu, "device_name");
+            backend["gpu"] = gpuSummary;
+        }
+        if (source.TryGetProperty("ram", out var ram) && ram.ValueKind == JsonValueKind.Object)
+            backend["ram"] = DiagnosticValues(ram, "total_bytes", "available_bytes");
+
+        backend["model"] = null;
+        if (source.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.Object)
+        {
+            var modelSummary = DiagnosticValues(model, "loaded");
+            modelSummary["name"] = DiagnosticLabel(model, "name");
+            modelSummary["runtime"] = null;
+            if (model.TryGetProperty("runtime", out var runtime) && runtime.ValueKind == JsonValueKind.Object)
+            {
+                var runtimeSummary = DiagnosticValues(runtime, "n_ctx", "n_batch", "n_ubatch",
+                    "gpu_layers_requested", "gpu_layers_estimated");
+                string? mode = DiagnosticLabel(runtime, "mode");
+                if (mode is "cpu" or "gpu_requested") runtimeSummary["mode"] = mode;
+                modelSummary["runtime"] = runtimeSummary;
+            }
+            backend["model"] = modelSummary;
+        }
+        return backend;
+    }
+
+    private static JsonObject DiagnosticValues(JsonElement source, params string[] fields)
+    {
+        var result = new JsonObject();
+        foreach (string field in fields)
+            if (source.TryGetProperty(field, out var value) && value.ValueKind is
+                JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null)
+                result[field] = JsonNode.Parse(value.GetRawText());
+        return result;
+    }
+
+    private static string? DiagnosticLabel(JsonElement source, string key)
+    {
+        if (!source.TryGetProperty(key, out var value) || value.ValueKind != JsonValueKind.String) return null;
+        string? label = value.GetString();
+        return label is { Length: > 0 and <= 128 } &&
+            !label.Any(c => char.IsControl(c) || c is '/' or '\\' or ':') ? label : null;
+    }
+
+    private QueryResponse RecordQueryDiagnostic(QueryResponse result)
+    {
+        var metrics = new Dictionary<string, double>();
+        if (result.Metrics.ValueKind == JsonValueKind.Object)
+        {
+            foreach (string key in new[] { "queue_ms", "load_ms", "first_content_ms", "tokenize_ms",
+                "prefill_ms", "decode_ms", "first_token_ms", "decode_tokens_per_second", "tokens_generated" })
+            {
+                if (result.Metrics.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.Number &&
+                    value.TryGetDouble(out double number) && double.IsFinite(number) && number >= 0)
+                    metrics[key] = number;
+            }
+        }
+
+        string status = result.Status is "completed" or "cancelled" or "error" or "interrupted"
+            ? result.Status : "unknown";
+        string? errorCode = result.ErrorCode switch
+        {
+            "attachment_context_exceeded" or "invalid_attachments" or "model_unavailable" or
+                "conversation_conflict" or "persistence_failed" or "generation_failed" => result.ErrorCode,
+            { Length: 8 } code when code.StartsWith("http_", StringComparison.Ordinal) &&
+                int.TryParse(code.AsSpan(5), out int http) && http is >= 400 and <= 599 => code,
+            _ => null
+        };
+        Volatile.Write(ref _lastQueryDiagnostic, new
+        {
+            status,
+            error_code = errorCode,
+            duration_ms = double.IsFinite(result.TimeMs) && result.TimeMs > 0 ? result.TimeMs : (double?)null,
+            metrics
+        });
+        return result;
     }
 
     // ========================================================================
@@ -80,13 +177,17 @@ public sealed partial class AlfredApiClient : IDisposable
         return await PostAsync<QueryResponse>("/query", request, 180);
     }
 
-    public async Task<QueryResponse?> SendQueryStreamingAsync(
+    public async Task<QueryResponse> SendQueryStreamingAsync(
         string question,
         string? conversationId,
         List<AttachedFileData>? attachedFiles,
         Action<long> onStarted,
         Action<string> onToken,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        long? expectedRevision = null,
+        List<HistoryMessage>? historyPrefix = null,
+        Action<bool?>? onUserTurnSaved = null,
+        bool rememberAttachmentNames = false)
     {
         string endpoint = string.IsNullOrEmpty(conversationId)
             ? "/query/stream"
@@ -96,9 +197,12 @@ public sealed partial class AlfredApiClient : IDisposable
             ? new QueryWithAttachmentRequest
             {
                 Question = question,
-                AttachedFiles = attachedFiles
+                ExpectedRevision = expectedRevision,
+                HistoryPrefix = historyPrefix,
+                AttachedFiles = attachedFiles,
+                RememberAttachmentNames = rememberAttachmentNames
             }
-            : (object)new QueryRequest { Question = question };
+            : (object)new QueryRequest { Question = question, ExpectedRevision = expectedRevision, HistoryPrefix = historyPrefix };
 
         using var httpReq = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
@@ -106,7 +210,6 @@ public sealed partial class AlfredApiClient : IDisposable
         };
         httpReq.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("text/event-stream"));
 
-        QueryResponse? finalResponse = null;
         try
         {
             // ConfigureAwait(false) en todos los awaits de I/O: el loop SSE no debe
@@ -118,10 +221,30 @@ public sealed partial class AlfredApiClient : IDisposable
                 .ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
-                var errBody = await response.Content.ReadAsStringAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                System.Diagnostics.Debug.WriteLine($"[AlfredAPI] Stream error {response.StatusCode}: {errBody}");
-                return null;
+                System.Diagnostics.Debug.WriteLine($"[AlfredAPI] Stream HTTP status {(int)response.StatusCode}");
+                if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+                    return RecordQueryDiagnostic(new QueryResponse { RevisionConflict = true, Status = "error", ErrorCode = "conversation_conflict", UserTurnSaved = false });
+                var failure = new QueryResponse
+                {
+                    Status = "error",
+                    ErrorCode = $"http_{(int)response.StatusCode}",
+                    UserTurnSaved = (int)response.StatusCode is >= 400 and < 500 and not 408 ? false : null
+                };
+                if (attachedFiles is { Count: > 0 } && response.StatusCode == System.Net.HttpStatusCode.RequestEntityTooLarge)
+                    failure.ErrorMessage = "La consulta con adjuntos supera el límite de envío. Reduce el tamaño de los archivos y vuelve a intentar.";
+                else if (response.Content.Headers.ContentType?.MediaType == "application/json")
+                {
+                    try
+                    {
+                        var details = await response.Content.ReadFromJsonAsync<QueryResponse>(JsonOptions, cancellationToken)
+                            .ConfigureAwait(false);
+                        failure.ErrorCode = details?.ErrorCode ?? failure.ErrorCode;
+                        failure.ErrorMessage = details?.ErrorMessage;
+                        failure.UserTurnSaved = details?.UserTurnSaved ?? failure.UserTurnSaved;
+                    }
+                    catch (JsonException) { /* Conservar el estado HTTP si el servidor no ofrece detalles JSON. */ }
+                }
+                return RecordQueryDiagnostic(failure);
             }
 
             using var stream = await response.Content.ReadAsStreamAsync(cancellationToken)
@@ -154,6 +277,9 @@ public sealed partial class AlfredApiClient : IDisposable
                             switch (currentEvent)
                             {
                                 case "start":
+                                    if (doc.RootElement.TryGetProperty("user_turn_saved", out var savedEl)
+                                        && (savedEl.ValueKind == JsonValueKind.True || savedEl.ValueKind == JsonValueKind.False))
+                                        onUserTurnSaved?.Invoke(savedEl.GetBoolean());
                                     if (doc.RootElement.TryGetProperty("request_id", out var idEl)
                                         && idEl.TryGetInt64(out var id))
                                     {
@@ -169,13 +295,14 @@ public sealed partial class AlfredApiClient : IDisposable
                                     }
                                     break;
                                 case "done":
-                                    finalResponse = JsonSerializer.Deserialize<QueryResponse>(json, JsonOptions);
+                                    if (JsonSerializer.Deserialize<QueryResponse>(json, JsonOptions) is { } terminal)
+                                        return RecordQueryDiagnostic(terminal);
                                     break;
                             }
                         }
                         catch (JsonException ex)
                         {
-                            System.Diagnostics.Debug.WriteLine($"[AlfredAPI] SSE parse error: {ex.Message}");
+                            System.Diagnostics.Debug.WriteLine($"[AlfredAPI] SSE parse error at byte {ex.BytePositionInLine}");
                         }
                     }
                     currentEvent = null;
@@ -199,28 +326,33 @@ public sealed partial class AlfredApiClient : IDisposable
         {
             // Cancelacion por parte del usuario: propagada para que el caller
             // sepa que debe limpiar el estado.
+            RecordQueryDiagnostic(new QueryResponse { Status = "interrupted" });
             throw;
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"[AlfredAPI] Stream exception: {ex.Message}");
+            System.Diagnostics.Debug.WriteLine($"[AlfredAPI] Stream exception: {ex.GetType().Name}");
         }
 
-        return finalResponse;
+        return RecordQueryDiagnostic(new QueryResponse { Status = "interrupted" });
     }
 
     /// <summary>
     /// Solicita al backend cancelar el query streaming en curso.
     /// Si request_id es 0, cancela el activo sin importar id.
     /// </summary>
-    public async Task<bool> CancelQueryAsync(long requestId = 0)
+    public async Task<bool> CancelQueryAsync(long requestId)
     {
+        if (requestId <= 0) return false;
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             using var response = await _http.PostAsync("/query/cancel",
                 ToJsonContent(new { request_id = requestId }), cts.Token);
-            return response.IsSuccessStatusCode;
+            if (!response.IsSuccessStatusCode) return false;
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cts.Token));
+            return doc.RootElement.TryGetProperty("cancelled", out var cancelled)
+                && cancelled.ValueKind == JsonValueKind.True;
         }
         catch
         {
@@ -357,31 +489,57 @@ public sealed partial class AlfredApiClient : IDisposable
         return await GetAsync<ModelConfig>("/models/config", 10);
     }
 
+    public Task<VerifiedModelProfileResponse?> GetVerifiedModelProfileAsync(string modelName)
+    {
+        return GetAsync<VerifiedModelProfileResponse>(
+            $"/models/verified-profile?model_name={Uri.EscapeDataString(modelName)}", 10);
+    }
+
     /// <summary>
     /// Guardar configuracion del modelo LLM. Retorna si requiere recargar el modelo.
     /// </summary>
-    public async Task<(bool Success, bool NeedsReload)> SetModelConfigAsync(ModelConfig config)
+    public async Task<(bool Success, bool NeedsReload, string? Error)> SetModelConfigAsync(ModelConfig config)
     {
         using var response = await PostRawAsync("/models/config", config, 15);
-        if (response == null || !response.IsSuccessStatusCode)
-            return (false, false);
-
+        if (response == null)
+            return (false, false, "No se pudo conectar con el servicio. Vuelve a intentarlo.");
+        if (!response.IsSuccessStatusCode)
+        {
+            if (response.StatusCode == System.Net.HttpStatusCode.BadRequest)
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                    if (doc.RootElement.TryGetProperty("error", out var error)
+                        && error.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(error.GetString()))
+                        return (false, false, error.GetString());
+                }
+                catch { }
+            }
+            return (false, false, "No se pudo guardar la configuración. Vuelve a intentarlo.");
+        }
         try
         {
             var body = await response.Content.ReadAsStringAsync();
-            var result = System.Text.Json.JsonSerializer.Deserialize<ModelConfigSaveResponse>(body, JsonOptions);
-            return (true, result?.NeedsReload ?? false);
+            var result = JsonSerializer.Deserialize<ModelConfigSaveResponse>(body, JsonOptions);
+            if (result != null) return (true, result.NeedsReload, null);
         }
-        catch
-        {
-            return (true, false);
-        }
+        catch { }
+        return (false, false, "No se pudo confirmar el resultado. Comprueba la configuración antes de continuar.");
     }
 
     /// <summary>
     /// Obtener parametros de inferencia auto-tuneados segun hardware detectado.
     /// Opcionalmente recibe model_path para ajustar al modelo especifico.
     /// </summary>
+    public Task<ModelEstimateResponse?> EstimateModelAsync(long? modelSizeBytes = null, int? nCtx = null)
+    {
+        var request = new Dictionary<string, object?> { ["model_size_bytes"] = modelSizeBytes };
+        if (nCtx.HasValue) request["n_ctx"] = nCtx.Value;
+        return PostAsync<ModelEstimateResponse>("/models/estimate", request, 15);
+    }
+
     public async Task<AutoTuneResult?> GetAutoTuneAsync(string? modelPath = null)
     {
         string endpoint = "/models/autotune";
@@ -394,17 +552,19 @@ public sealed partial class AlfredApiClient : IDisposable
     // Tokens
     // ========================================================================
 
-    public async Task<PdfExtractResponse?> ExtractPdfAsync(string filename, byte[] bytes)
+    public async Task<PdfExtractResponse?> ExtractPdfAsync(string filename, byte[] bytes, bool pageChunks = false)
     {
         var payload = new
         {
             filename,
             data_base64 = Convert.ToBase64String(bytes),
         };
-        return await PostAsync<PdfExtractResponse>("/files/extract-pdf", payload, 60);
+        string route = pageChunks ? "/files/extract-pdf?page_chunks=1" : "/files/extract-pdf";
+        return await PostAsync<PdfExtractResponse>(route, payload, 60);
     }
 
-    public async Task<TokenBudget?> GetTokenBudgetAsync(string? conversationId = null, string? draft = null)
+    public async Task<TokenBudget?> GetTokenBudgetAsync(string? conversationId = null, string? draft = null,
+        IReadOnlyList<AttachedFileData>? attachedFiles = null)
     {
         // El borrador puede ser grande. Enviarlo en la query string provocaba
         // HTTP 414 y desactivaba silenciosamente el medidor de contexto.
@@ -412,6 +572,7 @@ public sealed partial class AlfredApiClient : IDisposable
         {
             conversation_id = conversationId ?? "",
             draft = draft ?? "",
+            attached_files = attachedFiles ?? [],
         }, 10);
     }
 
@@ -426,7 +587,35 @@ public sealed partial class AlfredApiClient : IDisposable
 
     public async Task<List<ConversationThread>> ListConversationsAsync(int limit = 50, int offset = 0)
     {
-        return await GetAsync<List<ConversationThread>>($"/conversations?limit={limit}&offset={offset}") ?? [];
+        return await GetConversationsPageAsync(limit, offset) ?? [];
+    }
+
+    public async Task<List<ConversationThread>?> GetConversationsPageAsync(int limit, int offset,
+        string? query = null)
+    {
+        string endpoint = $"/conversations?limit={limit}&offset={offset}";
+        if (!string.IsNullOrWhiteSpace(query)) endpoint += $"&q={Uri.EscapeDataString(query)}";
+        return await GetAsync<List<ConversationThread>>(endpoint);
+    }
+
+    // El resultado conserva el conflicto para que la UI no vuelva a intentar
+    // usando una revisión que no corresponde al historial visible.
+    public async Task<(long? Revision, int Status)> ReplaceConversationMessagesAsync(
+        string id, long expectedRevision, List<HistoryMessage> messages)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            using var response = await _http.PutAsync($"/conversations/{id}/messages",
+                ToJsonContent(new { expected_revision = expectedRevision,
+                    messages }), cts.Token);
+            if (!response.IsSuccessStatusCode) return (null, (int)response.StatusCode);
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cts.Token));
+            if (doc.RootElement.TryGetProperty("revision", out var value) && value.TryGetInt64(out var revision))
+                return (revision, (int)response.StatusCode);
+            return (null, 0);
+        }
+        catch { return (null, 0); }
     }
 
     public async Task<ConversationDetail?> GetConversationAsync(string id)
@@ -490,10 +679,7 @@ public sealed partial class AlfredApiClient : IDisposable
 
     public async Task<List<ConversationThread>> SearchConversationsAsync(string query)
     {
-        var all = await ListConversationsAsync(200, 0);
-        if (string.IsNullOrWhiteSpace(query)) return all;
-        return all.Where(c =>
-            c.Title.Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
+        return await GetConversationsPageAsync(200, 0, query) ?? [];
     }
 
     // ========================================================================

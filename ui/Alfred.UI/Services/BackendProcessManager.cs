@@ -1,5 +1,7 @@
 using System.Diagnostics;
-using System.Net.NetworkInformation;
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
 
 namespace Alfred.UI.Services;
 
@@ -14,15 +16,28 @@ public sealed class BackendProcessManager : IDisposable
     private readonly int _port;
     private readonly string? _authToken;
     private readonly JobObject _jobObject = new();
+    private readonly object _state = new();
+    private readonly SemaphoreSlim _operations = new(1, 1);
+    private CancellationTokenSource _runCancellation = new();
     private bool _disposed;
-    private bool _stopRequested;             // true durante un stop/dispose intencional
+    private bool _stopRequested;
+    private int _stopOperations;
+    private bool _apiReady;
+    private bool _restartScheduled;
+    private bool _retryAllowed = true;
+    private long _restartGeneration;
     private int _restartAttempts;
     private const int MaxRestartAttempts = 3;
+    private static readonly TimeSpan StabilityPeriod = TimeSpan.FromSeconds(60);
 
     public event EventHandler<string>? StatusChanged;
     public event EventHandler<string>? OutputReceived;
 
-    public bool IsRunning => _process is { HasExited: false };
+    public bool IsRunning
+    {
+        get { lock (_state) { try { return _process is { HasExited: false }; } catch { return false; } } }
+    }
+    public bool IsApiReady { get { lock (_state) return _apiReady; } }
 
     public BackendProcessManager(string host = "127.0.0.1", int port = 8000,
         string? authToken = null)
@@ -32,157 +47,265 @@ public sealed class BackendProcessManager : IDisposable
         _authToken = authToken;
     }
 
-    /// <summary>
-    /// True si el puerto ya esta ocupado por otro proceso (p.ej. un backend
-    /// huerfano de una sesion anterior).
-    /// </summary>
     private bool IsPortInUse()
     {
         try
         {
-            var listeners = IPGlobalProperties.GetIPGlobalProperties()
-                .GetActiveTcpListeners();
-            foreach (var ep in listeners)
+            // El inventario de listeners puede estar restringido. Un bind
+            // exclusivo comprueba el puerto sin consultar ni tocar otros procesos.
+            var address = IPAddress.TryParse(_host, out var parsed)
+                ? parsed : Dns.GetHostAddresses(_host).FirstOrDefault();
+            if (address == null) return true;
+            using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
             {
-                if (ep.Port == _port) return true;
-            }
+                ExclusiveAddressUse = true
+            };
+            socket.Bind(new IPEndPoint(address, _port));
+            return false;
         }
-        catch { /* si no se puede consultar, asumir libre */ }
+        catch (SocketException) { return true; }
+        catch (ArgumentException) { return true; }
+        catch (UnauthorizedAccessException) { return true; }
+        catch (System.Security.SecurityException) { return true; }
+    }
+
+    public async Task<bool> StartAsync()
+    {
+        CancellationToken token;
+        lock (_state)
+        {
+            if (_disposed || _stopOperations != 0) return false;
+            if (_stopRequested)
+            {
+                // El ciclo anterior puede observar aun su token cancelado.
+                _runCancellation = new CancellationTokenSource();
+                _stopRequested = false;
+                _restartAttempts = 0;
+                _restartScheduled = false;
+                _restartGeneration++;
+            }
+            _retryAllowed = true;
+            token = _runCancellation.Token;
+        }
+        bool ready = await StartSerializedAsync(token).ConfigureAwait(false);
+        if (!ready && !token.IsCancellationRequested) QueueRestart();
+        return ready;
+    }
+
+    private async Task<bool> StartSerializedAsync(CancellationToken token)
+    {
+        try { await _operations.WaitAsync(token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return false; }
+        try
+        {
+            lock (_state)
+            {
+                if (_disposed || _stopRequested || token.IsCancellationRequested) return false;
+                if (_apiReady && _process is { HasExited: false }) return true;
+            }
+            Process? previous;
+            lock (_state) previous = _process;
+            if (previous != null) await CleanupOwnedProcessAsync(previous).ConfigureAwait(false);
+            string exePath = FindAlfredExe();
+            if (string.IsNullOrEmpty(exePath))
+            {
+                lock (_state) _retryAllowed = false;
+                StatusChanged?.Invoke(this, "error: alfred.exe no encontrado. Reinstala la aplicacion.");
+                return false;
+            }
+            if (IsPortInUse())
+            {
+                lock (_state) _retryAllowed = false;
+                StatusChanged?.Invoke(this, $"error: el puerto {_port} ya esta en uso. Cierra el proceso que ocupa el puerto y reintenta.");
+                return false;
+            }
+            Process? process = null;
+            try
+            {
+                string tokenArg = string.IsNullOrEmpty(_authToken) ? "" : $" --auth-token {_authToken}";
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = exePath, Arguments = $"--host {_host} --port {_port}{tokenArg}",
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true,
+                    WorkingDirectory = Path.GetDirectoryName(exePath) ?? ""
+                };
+                process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+                process.OutputDataReceived += OnOutputData;
+                process.ErrorDataReceived += OnErrorData;
+                process.Exited += OnExited;
+                lock (_state)
+                {
+                    if (_disposed || _stopRequested || token.IsCancellationRequested) { process.Dispose(); return false; }
+                    _process = process;
+                    _apiReady = false;
+                    process.Start();
+                    _jobObject.Assign(process);
+                }
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                StatusChanged?.Invoke(this, "starting");
+                bool ready = await WaitForHealthAsync(process, TimeSpan.FromSeconds(120), token).ConfigureAwait(false);
+                lock (_state)
+                {
+                    if (ready && ReferenceEquals(_process, process) && !_stopRequested && !_disposed && !process.HasExited)
+                        _apiReady = true;
+                    else ready = false;
+                }
+                if (ready)
+                {
+                    StatusChanged?.Invoke(this, "running");
+                    _ = ResetAfterStabilityAsync(process, token);
+                    return true;
+                }
+                if (!token.IsCancellationRequested) StatusChanged?.Invoke(this, "error: timeout o salida esperando backend");
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { StatusChanged?.Invoke(this, $"error: {ex.Message}"); }
+            if (process != null) await CleanupOwnedProcessAsync(process).ConfigureAwait(false);
+            return false;
+        }
+        finally { _operations.Release(); }
+    }
+
+    private async Task<bool> WaitForHealthAsync(Process process, TimeSpan timeout, CancellationToken token)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeoutCts.CancelAfter(timeout);
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+        while (!timeoutCts.IsCancellationRequested)
+        {
+            try
+            {
+                if (process.HasExited) return false;
+                using var response = await http.GetAsync($"http://{_host}:{_port}/health", timeoutCts.Token).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode && !process.HasExited)
+                {
+                    using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false));
+                    if (doc.RootElement.TryGetProperty("status", out var status) && status.GetString() == "healthy")
+                    {
+                        using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{_host}:{_port}/encryption/status");
+                        if (!string.IsNullOrEmpty(_authToken)) request.Headers.Add("X-Alfred-Token", _authToken);
+                        using var authenticated = await http.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
+                        if (authenticated.IsSuccessStatusCode && !process.HasExited) return true;
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested) { return false; }
+            catch { }
+            try { await Task.Delay(1000, timeoutCts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return false; }
+        }
         return false;
     }
 
-    /// <summary>
-    /// Inicia alfred.exe y espera a que el endpoint /health responda.
-    /// </summary>
-    public async Task<bool> StartAsync()
+    private async Task CleanupOwnedProcessAsync(Process process)
     {
-        if (IsRunning) return true;
-
-        _stopRequested = false;
-
-        string exePath = FindAlfredExe();
-        if (string.IsNullOrEmpty(exePath))
+        lock (_state)
         {
-            StatusChanged?.Invoke(this, "error: alfred.exe no encontrado. Reinstala la aplicacion.");
-            return false;
+            if (ReferenceEquals(_process, process)) { _process = null; _apiReady = false; }
+            process.Exited -= OnExited;
+            process.OutputDataReceived -= OnOutputData;
+            process.ErrorDataReceived -= OnErrorData;
         }
-
-        // Si el puerto ya esta ocupado, un /health exitoso podria venir de un
-        // backend ajeno u orfano: sondear antes de lanzar un hijo condenado.
-        if (IsPortInUse())
-        {
-            bool isAlfredBackend = await WaitForHealthAsync(
-                TimeSpan.FromSeconds(2), requireManagedProcess: false);
-            string owner = isAlfredBackend
-                ? "otra instancia del backend de Alfred"
-                : "otro proceso";
-            StatusChanged?.Invoke(this,
-                $"error: el puerto {_port} ya esta en uso por {owner}. " +
-                "Cierra el proceso que ocupa el puerto y reintenta.");
-            return false;
-        }
-
         try
         {
-            string tokenArg = string.IsNullOrEmpty(_authToken)
-                ? "" : $" --auth-token {_authToken}";
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = exePath,
-                Arguments = $"--host {_host} --port {_port}{tokenArg}",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                WorkingDirectory = Path.GetDirectoryName(exePath) ?? ""
-            };
-
-            _process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-            _process.OutputDataReceived += OnOutputData;
-            _process.ErrorDataReceived  += OnErrorData;
-            _process.Exited             += OnExited;
-
-            _process.Start();
-            // Asignar al Job Object kill-on-close: si la UI muere de forma
-            // abrupta (crash, kill), Windows termina alfred.exe con ella.
-            _jobObject.Assign(_process);
-            _process.BeginOutputReadLine();
-            _process.BeginErrorReadLine();
-
-            StatusChanged?.Invoke(this, "starting");
-
-            // Esperar a que el backend responda al health check
-            bool ready = await WaitForHealthAsync(TimeSpan.FromSeconds(120));
-            if (ready)
-            {
-                _restartAttempts = 0;   // arranque sano: resetear el contador
-                StatusChanged?.Invoke(this, "running");
-                return true;
-            }
-
-            StatusChanged?.Invoke(this, "error: timeout esperando backend");
-            return false;
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            try { await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
         }
-        catch (Exception ex)
-        {
-            StatusChanged?.Invoke(this, $"error: {ex.Message}");
-            return false;
-        }
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { }
+        finally { process.Dispose(); }
     }
 
-    /// <summary>
-    /// Detiene el proceso del backend.
-    /// </summary>
     public async Task StopAsync()
     {
-        _stopRequested = true;
-        if (_process == null || _process.HasExited) return;
-
+        lock (_state)
+        {
+            if (_disposed) return;
+            _stopOperations++;
+            _stopRequested = true;
+            _apiReady = false;
+            _runCancellation.Cancel();
+        }
+        await _operations.WaitAsync().ConfigureAwait(false);
         try
         {
-            _process.Kill(entireProcessTree: true);
-            // Esperar maximo 3 segundos a que termine
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            try { await _process.WaitForExitAsync(cts.Token); } catch (OperationCanceledException) { }
-        }
-        catch
-        {
-            // Proceso ya termino o no se pudo matar
+            Process? process;
+            lock (_state) process = _process;
+            if (process != null) await CleanupOwnedProcessAsync(process).ConfigureAwait(false);
+            StatusChanged?.Invoke(this, "stopped");
         }
         finally
         {
-            _process.Dispose();
-            _process = null;
-            StatusChanged?.Invoke(this, "stopped");
+            lock (_state) _stopOperations--;
+            _operations.Release();
         }
     }
 
-    private async Task<bool> WaitForHealthAsync(
-        TimeSpan timeout, bool requireManagedProcess = true)
+    private async Task ResetAfterStabilityAsync(Process process, CancellationToken token)
     {
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-        var deadline = DateTime.UtcNow + timeout;
-
-        while (DateTime.UtcNow < deadline)
+        try { await Task.Delay(StabilityPeriod, token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return; }
+        lock (_state)
         {
-            if (requireManagedProcess && (_process == null || _process.HasExited))
-                return false;
-
-            try
-            {
-                var response = await http.GetAsync($"http://{_host}:{_port}/health");
-                if (response.IsSuccessStatusCode)
-                    return true;
-            }
-            catch
-            {
-                // Backend aun no esta listo
-            }
-
-            await Task.Delay(1000);
+            if (!_disposed && !_stopRequested && ReferenceEquals(_process, process) && _apiReady && !process.HasExited)
+                _restartAttempts = 0;
         }
+    }
 
-        return false;
+    private void QueueRestart()
+    {
+        CancellationToken token;
+        long generation;
+        lock (_state)
+        {
+            if (_disposed || _stopRequested || _restartScheduled || !_retryAllowed) return;
+            _restartScheduled = true;
+            generation = ++_restartGeneration;
+            token = _runCancellation.Token;
+        }
+        _ = RestartLoopAsync(token, generation);
+    }
+
+    private async Task RestartLoopAsync(CancellationToken runToken, long generation)
+    {
+        try
+        {
+            while (true)
+            {
+                int attempt;
+                CancellationToken token;
+                lock (_state)
+                {
+                    if (_disposed || _stopRequested || !_retryAllowed || runToken.IsCancellationRequested || generation != _restartGeneration) return;
+                    if (_restartAttempts >= MaxRestartAttempts)
+                    {
+                        StatusChanged?.Invoke(this, "error: el backend se detuvo repetidamente. Revisa los logs.");
+                        return;
+                    }
+                    attempt = ++_restartAttempts;
+                    token = _runCancellation.Token;
+                }
+                StatusChanged?.Invoke(this, $"reiniciando backend (intento {attempt}/{MaxRestartAttempts})...");
+                try { await Task.Delay(TimeSpan.FromSeconds(attempt * 2), token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                if (await StartSerializedAsync(token).ConfigureAwait(false))
+                {
+                    lock (_state)
+                    {
+                        // Permite que una salida posterior programe otro intento.
+                        if (generation != _restartGeneration) return;
+                        _restartScheduled = false;
+                        if (!_disposed && !_stopRequested && _apiReady && _process is { HasExited: false }) return;
+                        _restartScheduled = true;
+                    }
+                }
+            }
+        }
+        finally { lock (_state) { if (generation == _restartGeneration) _restartScheduled = false; } }
     }
 
     /// <summary>
@@ -249,51 +372,35 @@ public sealed class BackendProcessManager : IDisposable
 
     private void OnExited(object? sender, EventArgs e)
     {
-        StatusChanged?.Invoke(this, "stopped");
-
-        // Salida inesperada (no un stop/dispose intencional): intentar
-        // reiniciar con backoff, hasta un maximo de intentos.
-        if (_stopRequested || _disposed) return;
-        if (_restartAttempts >= MaxRestartAttempts)
+        lock (_state)
         {
-            StatusChanged?.Invoke(this,
-                "error: el backend se detuvo repetidamente. Revisa los logs.");
-            return;
+            if (_disposed || _stopRequested || !ReferenceEquals(sender, _process)) return;
+            _apiReady = false;
         }
-
-        _restartAttempts++;
-        int attempt = _restartAttempts;
-        _ = Task.Run(async () =>
-        {
-            StatusChanged?.Invoke(this,
-                $"reiniciando backend (intento {attempt}/{MaxRestartAttempts})...");
-            await Task.Delay(TimeSpan.FromSeconds(attempt * 2));   // backoff lineal
-            if (_stopRequested || _disposed) return;
-            await StartAsync();
-        });
+        StatusChanged?.Invoke(this, "stopped");
+        QueueRestart();
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _stopRequested = true;
-
-        if (_process != null)
+        lock (_state)
         {
-            // Desuscribir para evitar fires post-dispose
-            _process.OutputDataReceived -= OnOutputData;
-            _process.ErrorDataReceived  -= OnErrorData;
-            _process.Exited             -= OnExited;
-
-            if (!_process.HasExited)
-                try { _process.Kill(entireProcessTree: true); } catch { }
-
-            _process.Dispose();
-            _process = null;
+            if (_disposed) return;
+            _disposed = true;
+            _stopRequested = true;
+            _apiReady = false;
+            _runCancellation.Cancel();
         }
-
-        // Cerrar el job termina cualquier proceso asignado que aun viva.
-        _jobObject.Dispose();
+        // Start/Stop nunca capturan el contexto de UI, asi que el cierre puede
+        // esperar a la operacion que posee el proceso antes de cerrar el Job.
+        _operations.Wait();
+        try
+        {
+            Process? process;
+            lock (_state) process = _process;
+            if (process != null) CleanupOwnedProcessAsync(process).GetAwaiter().GetResult();
+            _jobObject.Dispose();
+        }
+        finally { _operations.Release(); }
     }
 }

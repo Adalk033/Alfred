@@ -3,6 +3,8 @@ using Alfred.UI.Pages;
 using Alfred.UI.Services;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
@@ -25,9 +27,16 @@ public sealed partial class MainWindow : Window
     private bool _suppressNavigation;
     private string? _currentModelPath;
     private string _modelState = "idle";   // idle|loading|processing
+    private bool _hasLoadedModel;
+    private bool _switchingModel;
+    private int _modelInfoRequest;
+    private int _tokenMeterRevision;
     private DateTime _lastTokenFetch = DateTime.MinValue;
     private bool _tokenFetchInProgress;
-    private int _healthFailuresConsecutive = 0;
+    private int _healthFailuresConsecutive;
+    private int _backendGeneration;
+    private bool _windowClosed;
+    private bool _restartingBackend;
 
     public UiPreferences Prefs => UiPreferences.Instance;
 
@@ -69,38 +78,23 @@ public sealed partial class MainWindow : Window
         _healthTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
         _healthTimer.Tick += async (_, _) => await CheckHealth();
 
-        // Token meter: actualiza cada 600ms si hay cambios en el chat.
+        // Refresca los cambios del borrador en el próximo tick.
         _tokenTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
         _tokenTimer.Tick += async (_, _) => await RefreshTokenMeter();
-        ChatContext.Changed += () => _lastTokenFetch = DateTime.MinValue;   // forzar proximo tick
+        ChatContext.Changed += InvalidateTokenMeter;
 
         Closed += OnWindowClosed;
-        _ = StartBackendAsync();
+        _ = _backend.StartAsync();
 
         NavView.SelectedItem = NavView.MenuItems[0];
         ContentFrame.Navigate(typeof(ChatPage), _api);
     }
 
-    private async Task StartBackendAsync()
-    {
-        UpdateStatus("Iniciando backend...", Colors.Orange);
-
-        bool started = await _backend.StartAsync();
-        if (started)
-        {
-            UpdateStatus("Conectado", Colors.LimeGreen);
-            _healthTimer.Start();
-            _tokenTimer.Start();
-            await LoadModelInfo();
-        }
-        else
-        {
-            UpdateStatus("Error al iniciar", Colors.Red);
-        }
-    }
-
     private async Task LoadModelInfo()
     {
+        if (_windowClosed || !_backend.IsApiReady || _switchingModel) return;
+        int generation = _backendGeneration;
+        int request = ++_modelInfoRequest;
         try
         {
             var status = await _api.GetModelStatusAsync();
@@ -110,27 +104,44 @@ public sealed partial class MainWindow : Window
             if (health?.Stats is JsonElement stats && stats.TryGetProperty("model_state", out var st))
                 state = st.GetString() ?? "idle";
 
-            if (status != null)
+            DispatcherQueue.TryEnqueue(() =>
             {
-                DispatcherQueue.TryEnqueue(() =>
+                if (_windowClosed || generation != _backendGeneration || request != _modelInfoRequest
+                    || !_backend.IsApiReady || _switchingModel) return;
+                if (status == null)
                 {
-                    bool loaded = status.LlmLoaded;
-                    ModelName.Text = loaded
-                        ? (status.LlmModel ?? "Cargar modelo")
-                        : "Cargar modelo";
-                    UnloadModelButton.Visibility = loaded ? Visibility.Visible : Visibility.Collapsed;
-                    TokenMeterPanel.Visibility  = loaded ? Visibility.Visible : Visibility.Collapsed;
-                    _modelState = state;
-                    UpdateModelStateDot(loaded, state);
-
-                    // Backoff: el medidor de tokens solo tiene sentido con un
-                    // modelo cargado. Pausar su timer (600ms) cuando no lo hay.
-                    if (loaded && !_tokenTimer.IsEnabled) _tokenTimer.Start();
-                    else if (!loaded && _tokenTimer.IsEnabled) _tokenTimer.Stop();
-                });
-            }
+                    ResetModelInfo();
+                    return;
+                }
+                bool loaded = status.LlmLoaded;
+                if (ContentFrame.Content is ChatPage chat)
+                    chat.UpdateModelAvailability(status.ModelConfigured);
+                string modelName = loaded
+                    ? (string.IsNullOrWhiteSpace(status.LlmModel) ? "Modelo en uso" : status.LlmModel)
+                    : status.ModelConfigured == true ? "Modelo configurado" : "Cargar modelo";
+                bool modelChanged = loaded != _hasLoadedModel || modelName != ModelName.Text || state != _modelState;
+                _hasLoadedModel = loaded;
+                ModelName.Text = modelName;
+                UnloadModelButton.Visibility = loaded ? Visibility.Visible : Visibility.Collapsed;
+                _modelState = state;
+                UpdateModelStateDot(loaded, state);
+                UpdateTokenMeterVisibility();
+                if (modelChanged) InvalidateTokenMeter();
+            });
         }
         catch { /* ignorar */ }
+    }
+
+    private void ResetModelInfo()
+    {
+        _hasLoadedModel = false;
+        _modelState = "idle";
+        ModelName.Text = "Modelo no disponible";
+        UnloadModelButton.Visibility = Visibility.Collapsed;
+        UpdateTokenMeterVisibility();
+        UpdateModelStateDot(false, _modelState);
+        if (ContentFrame.Content is ChatPage chat)
+            chat.UpdateModelAvailability(null);
     }
 
     private void UpdateModelStateDot(bool loaded, string state)
@@ -242,29 +253,36 @@ public sealed partial class MainWindow : Window
 
     private async Task SwitchModelAsync(string name, string path)
     {
-        // UX optimista: estado LOADING inmediato.
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            ModelName.Text = "Cargando…";
-            _modelState = "loading";
-            UpdateModelStateDot(loaded: true, "loading");
-        });
+        if (_switchingModel) return;
+        _switchingModel = true;
+        ++_modelInfoRequest;
+        ModelName.Text = "Cargando…";
+        _modelState = "loading";
+        UpdateModelStateDot(loaded: true, "loading");
+        InvalidateTokenMeter();
 
-        var (ok, err, warning) = await _api.ChangeModelAsync(path);
-        if (ok)
+        try
         {
-            _currentModelPath = path;
-            await SaveRecentModelAsync(name, path);
-            if (!string.IsNullOrEmpty(warning))
-                NotificationService.Instance.ShowWarning(warning, "Modelo cargado");
+            var (ok, err, warning) = await _api.ChangeModelAsync(path);
+            if (ok)
+            {
+                _currentModelPath = path;
+                await SaveRecentModelAsync(name, path);
+                if (!string.IsNullOrEmpty(warning))
+                    NotificationService.Instance.ShowWarning(warning, "Modelo cargado");
+                else
+                    NotificationService.Instance.ShowSuccess($"Modelo '{name}' listo.", "Listo");
+            }
             else
-                NotificationService.Instance.ShowSuccess($"Modelo '{name}' listo.", "Listo");
+            {
+                NotificationService.Instance.ShowError(err, "Error cambiando modelo");
+            }
         }
-        else
+        finally
         {
-            NotificationService.Instance.ShowError(err, "Error cambiando modelo");
+            _switchingModel = false;
+            await LoadModelInfo();
         }
-        await LoadModelInfo();
     }
 
     private async Task<List<ModelInfo>> LoadRecentModelsAsync()
@@ -302,35 +320,85 @@ public sealed partial class MainWindow : Window
     // ========================================================================
     // Token meter
     // ========================================================================
+    private void UpdateTokenMeterVisibility()
+    {
+        var visibility = _hasLoadedModel && ContentFrame.Content is ChatPage
+            ? Visibility.Visible : Visibility.Collapsed;
+        if (TokenMeterPanel.Visibility == visibility) return;
+
+        TokenMeterPanel.Visibility = visibility;
+        InvalidateTokenMeter();
+        if (visibility == Visibility.Visible) _tokenTimer.Start();
+        else _tokenTimer.Stop();
+    }
+
+    private void InvalidateTokenMeter()
+    {
+        ++_tokenMeterRevision;
+        _lastTokenFetch = DateTime.MinValue;
+        if (TokenMeterPanel.Visibility != Visibility.Visible) return;
+
+        ResetTokenMeter(ContentFrame.Content is ChatPage { IsGenerating: true }
+            ? "Generando…" : "Calculando…");
+    }
+
+    private void ResetTokenMeter(string status)
+    {
+        TokenMeterBar.Value = 0;
+        TokenMeterText.Text = status;
+        ToolTipService.SetToolTip(TokenMeterPanel, status);
+        AutomationProperties.SetHelpText(TokenMeterBar, status);
+    }
+
     private async Task RefreshTokenMeter()
     {
-        // DispatcherTimer no espera a que termine un Tick async. Evitar
-        // acumular peticiones si tokenizar el contexto tarda mas de 600 ms.
-        if (_tokenFetchInProgress)
+        // Evita esperar por el tokenizador mientras se genera una respuesta.
+        if (_windowClosed || !_backend.IsApiReady || _tokenFetchInProgress || _modelState == "loading"
+            || TokenMeterPanel.Visibility != Visibility.Visible
+            || ContentFrame.Content is not ChatPage { IsGenerating: false } chat)
             return;
 
-        // Throttle: no pegar al endpoint mas rapido que cada 400ms salvo que
-        // el usuario haya cambiado algo (ChatContext.Changed resetea la marca).
-        if ((DateTime.UtcNow - _lastTokenFetch).TotalMilliseconds < 400)
+        // Reconsulta periódicamente si hay cambios externos, sin reenviar
+        // los adjuntos en cada tick con el borrador sin cambios.
+        if ((DateTime.UtcNow - _lastTokenFetch) < TimeSpan.FromSeconds(15))
             return;
         _lastTokenFetch = DateTime.UtcNow;
 
-        if (TokenMeterPanel.Visibility != Visibility.Visible) return;
-
         _tokenFetchInProgress = true;
+        int generation = _backendGeneration;
+        int revision = _tokenMeterRevision;
         try
         {
-            var budget = await _api.GetTokenBudgetAsync(
-                ChatContext.ConversationId, ChatContext.Draft);
-            if (budget == null) return;
+            var budget = await chat.GetDraftTokenBudgetAsync();
 
             DispatcherQueue.TryEnqueue(() =>
             {
-                TokenMeterBar.Value = budget.PorcentajeUsado;
-                TokenMeterText.Text = $"{budget.TotalTokensUsados} / {budget.MaxTokensContexto}";
+                if (_windowClosed || generation != _backendGeneration || revision != _tokenMeterRevision
+                    || !_backend.IsApiReady || !ReferenceEquals(ContentFrame.Content, chat)) return;
+                if (budget is not { MaxTokensContexto: > 0, TotalTokensUsados: >= 0 }
+                    || budget.TokenizerDisponible == false
+                    || (budget.TokenizerDisponible == null && budget.TotalTokensUsados == 0))
+                {
+                    ResetTokenMeter("Sin estimación");
+                    return;
+                }
 
-                // Color por umbrales
-                var color = budget.PorcentajeUsado switch
+                int used = budget.TotalTokensUsados;
+                int capacity = budget.MaxTokensContexto;
+                int reserved = Math.Max(0, budget.TokensReservadosParaRespuesta);
+                double percent = 100.0 * used / capacity;
+                TokenMeterBar.Maximum = capacity;
+                TokenMeterBar.Value = Math.Min(used, capacity);
+                TokenMeterText.Text = $"≈ {used:N0} / {capacity:N0}";
+
+                var description = $"Contexto estimado para el próximo mensaje: {used:N0} de {capacity:N0} tokens ({percent:0.#} %).\n"
+                    + $"Reserva configurada para la respuesta: {reserved:N0} tokens.";
+                if ((long)used + reserved > capacity)
+                    description += "\nEl uso estimado y la reserva superan el límite del contexto.";
+                ToolTipService.SetToolTip(TokenMeterPanel, description);
+                AutomationProperties.SetHelpText(TokenMeterBar, description);
+
+                var color = percent switch
                 {
                     >= 90 => Colors.OrangeRed,
                     >= 70 => Colors.Goldenrod,
@@ -347,41 +415,54 @@ public sealed partial class MainWindow : Window
 
     private async Task CheckHealth()
     {
+        if (_windowClosed || !_backend.IsApiReady) return;
+        int generation = _backendGeneration;
         bool healthy = await _api.IsHealthyAsync();
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            if (healthy)
-            {
-                _healthFailuresConsecutive = 0;
-                UpdateStatus("Conectado", Colors.LimeGreen);
-            }
-            else
-            {
-                _healthFailuresConsecutive++;
-                // Debounce: un timeout aislado no debe marcar desconexion visual.
-                if (_healthFailuresConsecutive >= 2)
-                    UpdateStatus("Desconectado", Colors.Red);
-            }
-        });
-
+        if (_windowClosed || generation != _backendGeneration || !_backend.IsApiReady) return;
         if (healthy)
+        {
+            _healthFailuresConsecutive = 0;
+            UpdateStatus("API lista", Colors.LimeGreen);
             await LoadModelInfo();
+        }
+        else if (++_healthFailuresConsecutive >= 2)
+        {
+            UpdateStatus("API sin respuesta", Colors.Red);
+            ResetModelInfo();
+        }
     }
 
     private void UpdateStatus(string text, Windows.UI.Color color)
     {
-        StatusText.Text = text;
         StatusDot.Background = new SolidColorBrush(color);
+        if (StatusText.Text == text) return;
+        StatusText.Text = text;
+        if (AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+            FrameworkElementAutomationPeer.CreatePeerForElement(StatusText)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
     }
 
     private void OnBackendStatusChanged(object? sender, string status)
     {
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueue(async () =>
         {
-            if (status == "running")
-                UpdateStatus("Conectado", Colors.LimeGreen);
+            if (_windowClosed) return;
+            if (_backend.IsApiReady)
+            {
+                if (status != "running" && _healthTimer.IsEnabled) return;
+                _healthFailuresConsecutive = 0;
+                UpdateStatus("API lista", Colors.LimeGreen);
+                _healthTimer.Start();
+                await LoadModelInfo();
+                return;
+            }
+            if (status == "running") return;
+            ++_backendGeneration;
+            _healthTimer.Stop();
+            ResetModelInfo();
+            if (status == "starting")
+                UpdateStatus("Backend iniciando", Colors.Orange);
             else if (status == "stopped")
-                UpdateStatus("Detenido", Colors.Red);
+                UpdateStatus("Backend detenido", Colors.Red);
             else if (status.StartsWith("error:", StringComparison.OrdinalIgnoreCase))
                 UpdateStatus(status, Colors.Red);
             else
@@ -460,6 +541,8 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void OnContentFrameNavigated(object sender, NavigationEventArgs e)
     {
+        UpdateTokenMeterVisibility();
+        InvalidateTokenMeter();
         string? tag = e.SourcePageType switch
         {
             Type t when t == typeof(ChatPage) => "chat",
@@ -527,11 +610,15 @@ public sealed partial class MainWindow : Window
 
     private async void OnRestartBackend(object sender, RoutedEventArgs e)
     {
-        UpdateStatus("Reiniciando...", Colors.Orange);
-        _healthTimer.Stop();
-        await _backend.StopAsync();
-        await Task.Delay(1000);
-        await StartBackendAsync();
+        if (_windowClosed || _restartingBackend) return;
+        _restartingBackend = true;
+        try
+        {
+            UpdateStatus("Reiniciando backend", Colors.Orange);
+            await _backend.StopAsync();
+            if (!_windowClosed) await _backend.StartAsync();
+        }
+        finally { _restartingBackend = false; }
     }
 
     private async void OnNewConversationFromSidebar(object sender, RoutedEventArgs e)
@@ -572,8 +659,10 @@ public sealed partial class MainWindow : Window
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        _windowClosed = true;
         _healthTimer.Stop();
         _tokenTimer.Stop();
+        ChatContext.Changed -= InvalidateTokenMeter;
         _backend.StatusChanged -= OnBackendStatusChanged;
         NotificationService.Instance.NotificationRequested -= OnNotificationRequested;
         _backend.Dispose();

@@ -1,10 +1,12 @@
+using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Alfred.UI.Services;
 
-/// <summary>
-/// Progreso de descarga de un modelo.
-/// </summary>
 public sealed class DownloadProgress
 {
     public long BytesDownloaded { get; set; }
@@ -15,237 +17,236 @@ public sealed class DownloadProgress
     public string? Error { get; set; }
 }
 
-/// <summary>
-/// Servicio para descargar modelos GGUF desde HuggingFace.
-/// Descarga directamente al directorio de modelos con reporte de progreso.
-/// </summary>
 public sealed class ModelDownloadService : IDisposable
 {
     private readonly HttpClient _http;
+    private readonly bool _ownsHttp;
     private readonly string _modelsDir;
+    private readonly object _sync = new();
     private CancellationTokenSource? _cts;
     private bool _disposed;
-
     public bool IsDownloading { get; private set; }
-
-    public ModelDownloadService()
-    {
-        _http = new HttpClient();
-        _http.DefaultRequestHeaders.UserAgent.Add(
-            new ProductInfoHeaderValue("Alfred", "2.0.0"));
-
-        // Resolver ruta de modelos igual que el backend C++
-        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        _modelsDir = Path.Combine(appData, "Alfred", "models");
-    }
-
     public string ModelsDirectory => _modelsDir;
 
-    /// <summary>
-    /// Verifica si un modelo ya esta descargado.
-    /// </summary>
-    public bool IsModelDownloaded(string fileName)
+    public ModelDownloadService(HttpClient? httpClient = null, string? modelsDirectory = null)
     {
-        return TryGetLocalModelPath(fileName, out string path) &&
-               File.Exists(path);
+        _ownsHttp = httpClient == null;
+        _http = httpClient ?? new HttpClient();
+        string? root = Environment.GetEnvironmentVariable("ALFRED_DATA_DIR");
+        if (modelsDirectory != null)
+            _modelsDir = Path.GetFullPath(modelsDirectory);
+        else if (root != null)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root))
+                throw new ArgumentException("ALFRED_DATA_DIR debe ser absoluto.");
+            _modelsDir = Path.Combine(Path.GetFullPath(root), "models");
+        }
+        else
+            _modelsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Alfred", "models");
     }
 
-    /// <summary>
-    /// Descarga un modelo desde la URL especificada al directorio de modelos.
-    /// Reporta progreso mediante el callback.
-    /// </summary>
-    public async Task<bool> DownloadModelAsync(
-        string url,
-        string fileName,
-        Action<DownloadProgress> onProgress)
+    public bool IsModelDownloaded(string fileName) => TryGetLocalModelPath(fileName, out var path) && File.Exists(path);
+
+    public async Task<bool> DownloadModelAsync(HfGgufFile file, Action<DownloadProgress> onProgress)
     {
-        if (IsDownloading)
-            return false;
-
-        IsDownloading = true;
-        _cts = new CancellationTokenSource();
+        if (!Begin(out var token)) return false;
         var progress = new DownloadProgress();
-
         try
         {
-            // Crear directorio si no existe
+            ArgumentNullException.ThrowIfNull(file);
             Directory.CreateDirectory(_modelsDir);
+            if (!TryGetLocalModelPath(file.FileName, out string target)) throw new InvalidDataException("Nombre de archivo GGUF invalido.");
+            RejectSplit(file.FileName);
+            if (file.Revision.Length != 40 || !file.Revision.All(Uri.IsHexDigit) || file.SizeBytes <= 0 ||
+                string.IsNullOrWhiteSpace(file.RepoId) || file.RepoId.Split('/').Length != 2 ||
+                file.RepoId.Split('/').Any(s => s is "" or "." or "..") ||
+                file.FileName.Split('/').Any(s => s is "" or "." or ".."))
+                throw new InvalidDataException("Faltan revision o tamano verificables del modelo.");
+            if (file.Sha256 != null && (file.Sha256.Length != 64 || !file.Sha256.All(Uri.IsHexDigit)))
+                throw new InvalidDataException("Hash del modelo invalido.");
+            if (File.Exists(target)) throw new IOException("Ya existe un archivo con ese nombre; no se sobrescribio.");
 
-            if (!TryGetLocalModelPath(fileName, out string targetPath))
-            {
-                progress.Error = "Nombre de archivo GGUF invalido.";
-                onProgress(progress);
-                return false;
-            }
-            string tempPath = targetPath + ".downloading";
-
-            // Verificar si ya existe
-            if (File.Exists(targetPath))
-            {
-                progress.IsCompleted = true;
-                onProgress(progress);
-                return true;
-            }
-
-            // Obtener tamano total con HEAD request
-            using var headRequest = new HttpRequestMessage(HttpMethod.Head, url);
-            using var headResponse = await _http.SendAsync(headRequest, _cts.Token);
-            long totalBytes = headResponse.Content.Headers.ContentLength ?? 0;
-            progress.TotalBytes = totalBytes;
-
-            // Verificar espacio libre antes de empezar (los GGUF pesan varios GB).
-            if (totalBytes > 0 && !HasEnoughFreeSpace(totalBytes))
-            {
-                progress.Error = "Espacio en disco insuficiente para descargar el modelo.";
-                onProgress(progress);
-                return false;
-            }
-
-            // Soporte de reanudacion: verificar descarga parcial
-            long existingBytes = 0;
-            if (File.Exists(tempPath))
-            {
-                existingBytes = new FileInfo(tempPath).Length;
-            }
-
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            if (existingBytes > 0)
-            {
-                request.Headers.Range = new RangeHeaderValue(existingBytes, null);
-            }
-
-            using var response = await _http.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, _cts.Token);
-
-            if (!response.IsSuccessStatusCode && response.StatusCode != System.Net.HttpStatusCode.PartialContent)
-            {
-                progress.Error = $"HTTP {(int)response.StatusCode}: {response.ReasonPhrase}";
-                onProgress(progress);
-                return false;
-            }
-
-            // Si el servidor no soporta rango, reiniciar descarga
-            if (existingBytes > 0 && response.StatusCode != System.Net.HttpStatusCode.PartialContent)
-            {
-                existingBytes = 0;
-            }
-
-            progress.BytesDownloaded = existingBytes;
+            string identity = JsonSerializer.Serialize(new { file.RepoId, file.FileName, file.Revision, file.SizeBytes, file.Sha256 });
+            string id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity))).ToLowerInvariant();
+            string temp = target + "." + id + ".downloading";
+            string metadata = temp + ".json";
+            if (File.Exists(temp) && (!File.Exists(metadata) || await File.ReadAllTextAsync(metadata, token) != identity))
+                throw new IOException("La identidad de la descarga parcial no coincide.");
+            if (!File.Exists(temp)) await File.WriteAllTextAsync(metadata, identity, token);
+            long existing = File.Exists(temp) ? new FileInfo(temp).Length : 0;
+            if (existing > file.SizeBytes) throw new InvalidDataException("La descarga parcial supera el tamano esperado.");
+            progress.TotalBytes = file.SizeBytes;
+            progress.BytesDownloaded = existing;
             onProgress(progress);
 
-            await using var contentStream = await response.Content.ReadAsStreamAsync(_cts.Token);
-            await using var fileStream = new FileStream(tempPath,
-                existingBytes > 0 ? FileMode.Append : FileMode.Create,
-                FileAccess.Write, FileShare.None, 81920);
-
-            var buffer = new byte[81920]; // 80 KB buffer
-            int bytesRead;
-            var lastReport = DateTime.UtcNow;
-
-            while ((bytesRead = await contentStream.ReadAsync(buffer, _cts.Token)) > 0)
+            if (existing < file.SizeBytes)
             {
-                await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), _cts.Token);
-                progress.BytesDownloaded += bytesRead;
-
-                // Reportar progreso cada 200ms para no saturar la UI
-                if ((DateTime.UtcNow - lastReport).TotalMilliseconds >= 200)
+                EnsureSpace(file.SizeBytes - existing);
+                using var request = new HttpRequestMessage(HttpMethod.Get, file.DownloadUrl);
+                if (existing > 0) request.Headers.Range = new RangeHeaderValue(existing, null);
+                using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+                if (existing > 0 && response.StatusCode == HttpStatusCode.OK)
                 {
-                    onProgress(progress);
-                    lastReport = DateTime.UtcNow;
+                    // El truncado recupera los bytes ya ocupados por el parcial;
+                    // el espacio pendiente ya fue comprobado antes de la solicitud.
+                    existing = 0;
                 }
+                else if (response.StatusCode == HttpStatusCode.PartialContent)
+                {
+                    var range = response.Content.Headers.ContentRange;
+                    if (range?.Unit != "bytes" || range.From != existing || range.To != file.SizeBytes - 1 || range.Length != file.SizeBytes)
+                        throw new InvalidDataException("El rango de descarga no coincide con el archivo solicitado.");
+                }
+                else if (response.StatusCode != HttpStatusCode.OK)
+                    throw new HttpRequestException($"Error HTTP {(int)response.StatusCode} al descargar el modelo.");
+                long remaining = file.SizeBytes - existing;
+                if (response.Content.Headers.ContentLength is long length && length != remaining)
+                    throw new InvalidDataException("El tamano de la respuesta no coincide con el esperado.");
+                progress.BytesDownloaded = existing;
+                await using var input = await response.Content.ReadAsStreamAsync(token);
+                await using var output = new FileStream(temp, existing > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
+                await CopyAsync(input, output, remaining, progress, onProgress, token);
             }
-
-            // Mover archivo temporal a destino final
-            fileStream.Close();
-            if (File.Exists(targetPath))
-                File.Delete(targetPath);
-            File.Move(tempPath, targetPath);
-
+            try
+            {
+                await ValidateAndPublishAsync(temp, target, file.SizeBytes, file.Sha256, token);
+            }
+            catch (InvalidDataException)
+            {
+                // Un parcial completo con contenido invalido no se puede reanudar.
+                // Solo se eliminan los archivos ligados a esta identidad.
+                try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                try { File.Delete(metadata); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                throw;
+            }
+            try { File.Delete(metadata); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             progress.IsCompleted = true;
             onProgress(progress);
             return true;
         }
-        catch (OperationCanceledException)
-        {
-            progress.IsCancelled = true;
-            onProgress(progress);
-            return false;
-        }
-        catch (Exception ex)
-        {
-            progress.Error = ex.Message;
-            onProgress(progress);
-            return false;
-        }
-        finally
-        {
-            IsDownloading = false;
-            _cts?.Dispose();
-            _cts = null;
-        }
+        catch (OperationCanceledException) { progress.IsCancelled = true; onProgress(progress); return false; }
+        catch (Exception ex) { progress.Error = ex.Message; onProgress(progress); return false; }
+        finally { End(); }
     }
 
-    /// <summary>
-    /// Comprueba que el volumen de destino tenga sitio para el archivo mas un
-    /// margen del 5% (metadatos, archivo temporal .downloading, etc.).
-    /// </summary>
-    private bool HasEnoughFreeSpace(long requiredBytes)
+    public async Task<bool> ImportModelAsync(Stream source, string fileName, long length, Action<DownloadProgress> onProgress)
     {
+        if (!Begin(out var token)) return false;
+        var progress = new DownloadProgress { TotalBytes = length };
+        string? temp = null;
         try
         {
-            string? root = Path.GetPathRoot(Path.GetFullPath(_modelsDir));
-            if (string.IsNullOrEmpty(root)) return true;   // no verificable: no bloquear
-            var drive = new DriveInfo(root);
-            long needed = requiredBytes + requiredBytes / 20;   // +5%
-            return drive.AvailableFreeSpace >= needed;
+            Directory.CreateDirectory(_modelsDir);
+            if (!TryGetLocalModelPath(fileName, out string target)) throw new InvalidDataException("Nombre de archivo GGUF invalido.");
+            RejectSplit(fileName);
+            if (length <= 0) throw new InvalidDataException("Tamano de archivo invalido.");
+            if (File.Exists(target)) throw new IOException("Ya existe un archivo con ese nombre; no se sobrescribio.");
+            EnsureSpace(length);
+            temp = target + "." + Guid.NewGuid().ToString("N") + ".importing";
+            await using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true))
+                await CopyAsync(source, output, length, progress, onProgress, token);
+            await ValidateAndPublishAsync(temp, target, length, null, token);
+            progress.IsCompleted = true;
+            onProgress(progress);
+            return true;
         }
-        catch
+        catch (OperationCanceledException) { progress.IsCancelled = true; onProgress(progress); return false; }
+        catch (Exception ex) { progress.Error = ex.Message; onProgress(progress); return false; }
+        finally
         {
-            return true;   // ante cualquier error, no bloquear la descarga
+            try { if (temp != null && File.Exists(temp)) File.Delete(temp); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            End();
         }
     }
 
-    /// <summary>
-    /// Convierte la ruta remota del repositorio en un nombre local plano y
-    /// comprueba que el destino permanezca dentro del directorio de modelos.
-    /// </summary>
-    private bool TryGetLocalModelPath(string fileName, out string targetPath)
+    private static async Task CopyAsync(Stream source, Stream destination, long remaining, DownloadProgress progress, Action<DownloadProgress> report, CancellationToken token)
     {
-        targetPath = "";
-        string normalized = fileName.Replace('\\', '/');
-        string safeName = Path.GetFileName(normalized);
-        if (string.IsNullOrWhiteSpace(safeName) ||
-            !safeName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) ||
-            safeName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        byte[] buffer = new byte[81920];
+        long copied = 0;
+        var lastReport = DateTime.UtcNow;
+        int read;
+        while ((read = await source.ReadAsync(buffer.AsMemory(), token)) != 0)
         {
-            return false;
+            if (read > remaining - copied) throw new InvalidDataException("El archivo excede el tamano esperado.");
+            await destination.WriteAsync(buffer.AsMemory(0, read), token);
+            copied += read;
+            progress.BytesDownloaded += read;
+            if ((DateTime.UtcNow - lastReport).TotalMilliseconds >= 200) { report(progress); lastReport = DateTime.UtcNow; }
         }
+        if (copied != remaining) throw new EndOfStreamException("El archivo quedo incompleto; se puede reanudar la descarga.");
+    }
 
-        string modelsRoot = Path.GetFullPath(_modelsDir)
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
-            Path.DirectorySeparatorChar;
-        string candidate = Path.GetFullPath(Path.Combine(modelsRoot, safeName));
-        if (!candidate.StartsWith(modelsRoot, StringComparison.OrdinalIgnoreCase))
-            return false;
+    private static async Task ValidateAndPublishAsync(string temp, string target, long length, string? expectedHash, CancellationToken token)
+    {
+        await using (var stream = new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true))
+        {
+            if (stream.Length != length || length < 24) throw new InvalidDataException("Archivo GGUF incompleto.");
+            byte[] header = new byte[8];
+            await stream.ReadExactlyAsync(header, token);
+            if (header[0] != 'G' || header[1] != 'G' || header[2] != 'U' || header[3] != 'F' ||
+                BitConverter.ToUInt32(header, 4) is < 2 or > 3)
+                throw new InvalidDataException("Cabecera o version GGUF invalida.");
+            if (expectedHash != null)
+            {
+                stream.Position = 0;
+                string actual = Convert.ToHexString(await SHA256.HashDataAsync(stream, token));
+                if (!actual.Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("El hash del archivo no coincide.");
+            }
+        }
+        token.ThrowIfCancellationRequested();
+        File.Move(temp, target, false);
+    }
 
-        targetPath = candidate;
+    private static void RejectSplit(string name)
+    {
+        if (Regex.IsMatch(name, @"-\d{5}-of-\d{5}\.gguf$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+            throw new InvalidDataException("Los modelos GGUF fragmentados aun no son compatibles.");
+    }
+
+    private void EnsureSpace(long required)
+    {
+        string? root = Path.GetPathRoot(Path.GetFullPath(_modelsDir));
+        if (root == null) return;
+        long available;
+        try { available = new DriveInfo(root).AvailableFreeSpace; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return; }
+        if (required > available || required / 20 > available - required)
+            throw new IOException("Espacio en disco insuficiente para completar el modelo.");
+    }
+
+    private bool TryGetLocalModelPath(string fileName, out string target)
+    {
+        target = "";
+        string normalized = fileName.Replace('\\', '/');
+        string name = Path.GetFileName(normalized);
+        if (string.IsNullOrWhiteSpace(name) || !name.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) ||
+            name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
+        string root = Path.GetFullPath(_modelsDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        string candidate = Path.GetFullPath(Path.Combine(root, name));
+        if (!candidate.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return false;
+        target = candidate;
         return true;
     }
 
-    /// <summary>
-    /// Cancela la descarga en curso.
-    /// </summary>
-    public void CancelDownload()
+    private bool Begin(out CancellationToken token)
     {
-        _cts?.Cancel();
+        lock (_sync)
+        {
+            if (_disposed || IsDownloading) { token = default; return false; }
+            IsDownloading = true;
+            _cts = new CancellationTokenSource();
+            token = _cts.Token;
+            return true;
+        }
     }
-
+    private void End() { lock (_sync) { IsDownloading = false; _cts?.Dispose(); _cts = null; } }
+    public void CancelDownload() { lock (_sync) _cts?.Cancel(); }
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _cts?.Cancel();
-        _cts?.Dispose();
-        _http.Dispose();
+        lock (_sync) { if (_disposed) return; _disposed = true; _cts?.Cancel(); }
+        if (_ownsHttp) _http.Dispose();
     }
 }

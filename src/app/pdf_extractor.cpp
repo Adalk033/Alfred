@@ -64,11 +64,14 @@ std::string utf16le_to_utf8(const unsigned short* s, size_t len) {
     out.reserve(len);
     for (size_t i = 0; i < len; ++i) {
         uint32_t cp = s[i];
-        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len) {
-            uint32_t hi = cp - 0xD800;
-            uint32_t lo = s[i + 1] - 0xDC00;
-            cp = 0x10000 + (hi << 10) + lo;
-            ++i;
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+            if (i + 1 < len && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (s[++i] - 0xDC00);
+            } else {
+                cp = 0xFFFD;
+            }
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            cp = 0xFFFD;
         }
         if (cp == 0) continue;
         if (cp < 0x80) {
@@ -99,7 +102,8 @@ std::string extract_page_text(FPDF_PAGE page) {
         FPDFText_ClosePage(tp);
         return "";
     }
-    std::vector<unsigned short> buf(static_cast<size_t>(nchars) + 1, 0);
+    // Un caracter Unicode puede ocupar dos unidades UTF-16.
+    std::vector<unsigned short> buf(static_cast<size_t>(nchars) * 2 + 1, 0);
     int written = FPDFText_GetText(tp, 0, nchars, buf.data());
     FPDFText_ClosePage(tp);
     if (written <= 0) return "";
@@ -158,7 +162,10 @@ void chunk_by_tokens(std::vector<PdfChunk>& chunks_out,
             if (overlap_tokens > 0) {
                 size_t approx_chars = static_cast<size_t>(overlap_tokens) * 4;
                 if (buf.size() > approx_chars) {
-                    tail = buf.substr(buf.size() - approx_chars);
+                    size_t start = buf.size() - approx_chars;
+                    while (start < buf.size() &&
+                           (static_cast<unsigned char>(buf[start]) & 0xC0) == 0x80) ++start;
+                    tail = buf.substr(start);
                 }
             }
             flush(current_start_page, end);
@@ -191,7 +198,8 @@ void PdfExtractor::shutdown() {
 PdfDocument PdfExtractor::extract_from_bytes(const uint8_t* data, size_t size,
                                              LLMEngine* llm,
                                              int target_tokens,
-                                             int overlap_tokens)
+                                             int overlap_tokens,
+                                             bool page_chunks)
 {
     PdfDocument doc;
     if (!data || size == 0) {
@@ -223,7 +231,12 @@ PdfDocument PdfExtractor::extract_from_bytes(const uint8_t* data, size_t size,
 
     for (int i = 0; i < doc.pages; ++i) {
         FPDF_PAGE page = FPDF_LoadPage(pdf, i);
-        if (!page) continue;
+        if (!page) {
+            if (!page_chunks) continue;
+            FPDF_CloseDocument(pdf);
+            doc.error = "No se pudo leer una pagina del PDF";
+            return doc;
+        }
         std::string t = extract_page_text(page);
         FPDF_ClosePage(page);
         page_texts.emplace_back(i + 1, std::move(t));
@@ -231,7 +244,18 @@ PdfDocument PdfExtractor::extract_from_bytes(const uint8_t* data, size_t size,
 
     FPDF_CloseDocument(pdf);
 
-    chunk_by_tokens(doc.chunks, llm, page_texts, target_tokens, overlap_tokens);
+    if (page_chunks) {
+        doc.chunks.reserve(page_texts.size());
+        for (const auto& [page_number, text] : page_texts) {
+            PdfChunk chunk;
+            chunk.page_start = page_number;
+            chunk.page_end = page_number;
+            chunk.text = clean_text(text);
+            doc.chunks.push_back(std::move(chunk));
+        }
+    } else {
+        chunk_by_tokens(doc.chunks, llm, page_texts, target_tokens, overlap_tokens);
+    }
     for (const auto& c : doc.chunks) doc.total_tokens += c.tokens;
 
     doc.ok = true;
@@ -241,7 +265,8 @@ PdfDocument PdfExtractor::extract_from_bytes(const uint8_t* data, size_t size,
 PdfDocument PdfExtractor::extract_from_path(const std::string& path,
                                             LLMEngine* llm,
                                             int target_tokens,
-                                            int overlap_tokens)
+                                            int overlap_tokens,
+                                            bool page_chunks)
 {
     PdfDocument doc;
     std::ifstream in(path, std::ios::binary);
@@ -252,7 +277,7 @@ PdfDocument PdfExtractor::extract_from_path(const std::string& path,
     std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)),
                               std::istreambuf_iterator<char>());
     return extract_from_bytes(buf.data(), buf.size(), llm,
-                              target_tokens, overlap_tokens);
+                              target_tokens, overlap_tokens, page_chunks);
 }
 
 std::string PdfDocument::full_text() const {
