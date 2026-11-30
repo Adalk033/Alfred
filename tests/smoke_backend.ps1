@@ -4,11 +4,12 @@ param(
     [string]$ModelFile,
     [Nullable[bool]]$ExpectEncryption,
     [switch]$RequireGpu,
+    [switch]$RequireInklingProtocol,
     [ValidateRange(0, 100)][int]$BenchmarkIterations = 0
 )
 
 $ErrorActionPreference = 'Stop'
-if ($RequireGpu -and -not $ModelFile) { throw 'RequireGpu necesita un archivo GGUF de prueba.' }
+if (($RequireGpu -or $RequireInklingProtocol) -and -not $ModelFile) { throw 'RequireGpu y RequireInklingProtocol necesitan un archivo GGUF de prueba.' }
 if ($BenchmarkIterations -gt 0 -and -not $ModelFile) { throw 'BenchmarkIterations necesita un archivo GGUF de prueba.' }
 $exe = (Resolve-Path -LiteralPath $BackendExe).Path
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'BackendExe no es un archivo.' }
@@ -264,7 +265,15 @@ try {
         $beforeProfile = Request GET $profileRoute
         Assert-Condition ($beforeProfile.Status -eq 200 -and $null -eq ($beforeProfile.Body | ConvertFrom-Json).profile) 'Apareció un perfil antes de probar el modelo.'
         $layers = if ($RequireGpu) { 999 } else { 0 }
-        $settings = Request POST '/models/config' @{ n_gpu_layers = $layers; offload_kqv = [bool]$RequireGpu; max_tokens = 32 }
+        $loadSettings = @{ n_gpu_layers = $layers; offload_kqv = [bool]$RequireGpu; max_tokens = 32 }
+        if ($RequireInklingProtocol) {
+            $loadSettings.n_ctx = 2048
+            $loadSettings.n_batch = 256
+            $loadSettings.n_ubatch = 128
+            $loadSettings.seed = 1234
+            $loadSettings.n_gpu_layers = if ($RequireGpu) { 99 } else { 0 }
+        }
+        $settings = Request POST '/models/config' $loadSettings
         Assert-Condition ($settings.Status -eq 200) 'No se pudo configurar el modo de prueba.'
         $change = Request POST '/models/change' @{ model_name = $name }
         Assert-Condition ($change.Status -eq 200) 'No se pudo cargar el modelo fixture.'
@@ -278,6 +287,51 @@ try {
             $verifiedData = ($verified.Body | ConvertFrom-Json).profile
             Assert-Condition ($verified.Status -eq 200 -and $verifiedData.schema_version -eq 1 -and
                 $verifiedData.settings.max_tokens -eq 32 -and $verifiedData.settings.n_gpu_layers -eq 0) 'Falta el perfil probado con la configuración CPU.'
+        }
+        if ($RequireInklingProtocol) {
+            $settings = Request POST '/models/config' @{
+                temperature = 0; top_k = 0; top_p = 1; min_p = 0; repeat_penalty = 1; repeat_last_n = 0
+                max_tokens = 768; thinking_enabled = $false
+            }
+            Assert-Condition ($settings.Status -eq 200) 'No se pudo configurar el control nativo.'
+            $nativeStatus = (Request GET '/models/status').Body | ConvertFrom-Json
+            Assert-Condition ($nativeStatus.chat.prompt_format -eq 'gguf_jinja' -and
+                $nativeStatus.chat.tool_calls -and $nativeStatus.chat.eos_token -eq 200006) 'Capacidades nativas de Inkling inesperadas.'
+            $literal = Request POST '/query/stream' @{ question = 'Responde exactamente con este texto: User: Assistant: </s>' }
+            $events = @(Parse-Events $literal.Body)
+            $done = @($events | Where-Object Name -eq 'done')
+            Assert-Condition ($done.Count -eq 1 -and $events[-1].Name -eq 'done' -and
+                $done[0].Data.termination_reason -eq 'eog' -and $done[0].Data.terminal_token -in @(199999, 200006) -and
+                $done[0].Data.answer.Contains('User: Assistant: </s>')) (
+                    'Inkling perdió texto literal o no llegó a EOG. ' + ($done[0].Data | Select-Object termination_reason, terminal_token, error_code, answer | ConvertTo-Json -Compress))
+            $clock = @{ name = 'local_clock'; description = 'Devuelve la hora local actual. Úsala solo si el usuario solicita la hora.';
+                input_schema = @{ type = 'object'; properties = @{}; additionalProperties = $false } }
+            $hello = @(Parse-Events (Request POST $agentRoute @{ question = 'Hola.'; tools = @($clock) }).Body)
+            $helloDone = @($hello | Where-Object Name -eq 'done')
+            Assert-Condition ($helloDone.Count -eq 1 -and $helloDone[0].Data.finish_reason -eq 'stop' -and
+                $helloDone[0].Data.tool_calls.Count -eq 0) 'El saludo produjo una llamada innecesaria.'
+            $clockConversation = (Request POST '/conversations' @{ title = 'Reloj de prueba' }).Body | ConvertFrom-Json
+            $clockEvents = @(Parse-Events (Request POST $agentRoute @{
+                question = '¿Qué hora es?'; tools = @($clock); conversation_id = $clockConversation.id
+            }).Body)
+            $clockCall = @($clockEvents | Where-Object Name -eq 'tool_call')
+            Assert-Condition ($clockCall.Count -eq 1 -and $clockCall[0].Data.name -eq 'local_clock' -and
+                $clockEvents[-1].Data.finish_reason -eq 'tool_calls') 'Falló la invocación nativa del reloj.'
+            $resultBody = @{ conversation_id = $clockConversation.id;
+                tool_results = @(@{ id = $clockCall[0].Data.id; content = '14:00' }) }
+            $final = @(Parse-Events (Request POST $agentRoute $resultBody).Body)
+            Assert-Condition ($final[-1].Data.finish_reason -eq 'stop' -and $final[-1].Data.answer.Contains('14:00') -and
+                $final[-1].Data.tool_calls.Count -eq 0) 'Falló la continuación correlacionada.'
+            $replay = @(Parse-Events (Request POST $agentRoute $resultBody).Body)
+            Assert-Condition ($replay[-1].Data.error_code -eq 'uncorrelated_tool_result') 'El backend aceptó un resultado repetido.'
+            $clockHistory = (Request GET "/conversations/$($clockConversation.id)").Body | ConvertFrom-Json
+            Assert-Condition ($clockHistory.messages.Count -eq 2 -and $clockHistory.messages[1].structured_response -and
+                $clockHistory.messages[1].content.Contains('14:00')) 'El turno de agente no se guardó como respuesta final.'
+            Assert-Condition ((Request POST '/models/config' @{ max_tokens = 1 }).Status -eq 200) 'No se pudo fijar un token.'
+            $limited = @(Parse-Events (Request POST '/query/stream' @{ question = 'Explica cinco recetas de huevo.' }).Body)
+            Assert-Condition ($limited[-1].Data.termination_reason -eq 'token_limit' -and
+                $limited[-1].Data.status -eq 'truncated') 'Se confundió el límite con un fin natural.'
+            Assert-Condition ((Request POST '/models/config' @{ max_tokens = 512 }).Status -eq 200) 'No se pudo recuperar el presupuesto.'
         }
         $generation = Request POST "/conversations/$id/query/stream" @{ question = 'Say hello.'; expected_revision = 1 }
         Assert-Condition ($generation.Status -eq 200) 'Falló SSE con modelo.'
@@ -338,7 +392,7 @@ try {
             $samples = for ($i = 0; $i -lt $BenchmarkIterations; $i++) {
                 $probe = Request POST '/query/stream' @{ question = 'Continue the story: Once upon a time' }
                 $done = @((Parse-Events $probe.Body) | Where-Object Name -eq 'done')
-                Assert-Condition ($probe.Status -eq 200 -and $done.Count -eq 1 -and $done[0].Data.status -eq 'completed') 'Falló una muestra del benchmark.'
+                Assert-Condition ($probe.Status -eq 200 -and $done.Count -eq 1 -and $done[0].Data.status -in @('completed', 'truncated')) 'Falló una muestra del benchmark.'
                 $done[0].Data.metrics
             }
             foreach ($metric in @('queue_ms', 'load_ms', 'first_content_ms', 'tokenize_ms', 'prefill_ms', 'decode_ms', 'decode_tokens_per_second')) {

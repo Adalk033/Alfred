@@ -90,7 +90,8 @@ public:
     int64_t add_message(const std::string& conversation_id, const std::string& role,
                      const std::string& content, const std::string& metadata = "",
                      std::optional<int64_t> expected_revision = std::nullopt,
-                     const std::string& attachment_names_json = "[]");
+                     const std::string& attachment_names_json = "[]",
+                     const std::string& agent_transcript = "");
     std::vector<ConversationMessage> get_messages(const std::string& conversation_id,
                                                    int limit = 50);
     void clear_messages(const std::string& conversation_id);

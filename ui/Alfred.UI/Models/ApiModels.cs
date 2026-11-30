@@ -68,6 +68,15 @@ public sealed class AttachedFileData
 
 public sealed class QueryResponse
 {
+    [JsonPropertyName("termination_reason")]
+    public string? TerminationReason { get; set; }
+
+    [JsonPropertyName("prompt_format")]
+    public string? PromptFormat { get; set; }
+
+    [JsonPropertyName("reasoning")]
+    public string? Reasoning { get; set; }
+
     [JsonPropertyName("status")]
     public string? Status { get; set; }
 
@@ -125,6 +134,9 @@ public sealed class ConversationThread
 
 public sealed class ConversationMessage
 {
+    [JsonPropertyName("structured_response")]
+    public bool StructuredResponse { get; set; }
+
     [JsonPropertyName("id")]
     public long Id { get; set; }
 
@@ -244,6 +256,9 @@ public sealed class ModelEstimateResponse
 
 public sealed class ModelStatus
 {
+    [JsonPropertyName("chat")]
+    public ModelChatCapabilities? Chat { get; set; }
+
     [JsonPropertyName("model_configured")]
     public bool? ModelConfigured { get; set; }
 
@@ -258,6 +273,21 @@ public sealed class ModelStatus
 
     [JsonPropertyName("models_dir")]
     public string? ModelsDir { get; set; }
+}
+
+public sealed class ModelChatCapabilities
+{
+    [JsonPropertyName("architecture")]
+    public string? Architecture { get; set; }
+
+    [JsonPropertyName("prompt_format")]
+    public string? PromptFormat { get; set; }
+
+    [JsonPropertyName("tool_calls")]
+    public bool ToolCalls { get; set; }
+
+    [JsonPropertyName("reasoning")]
+    public string? Reasoning { get; set; }
 }
 
 public sealed class ModelRuntime

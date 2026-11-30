@@ -637,7 +637,7 @@ public sealed partial class ChatPage : Page
             variant.UserTurnSaved = response?.UserTurnSaved ?? userTurnSaved;
             ConfirmAttachmentNames(variant, response?.AttachmentNamesSaved == true);
             string status = response?.Status ?? "interrupted";
-            if (status is not ("completed" or "cancelled" or "interrupted" or "error"))
+            if (status is not ("completed" or "cancelled" or "interrupted" or "error" or "truncated"))
                 status = "interrupted";
             _conversationRevision = response?.Revision;
             variant.Pending = false;
@@ -651,15 +651,19 @@ public sealed partial class ChatPage : Page
             if (completed)
             {
                 variant.AssistantText = response!.Answer;
+                variant.StructuredResponse = !string.IsNullOrEmpty(response.PromptFormat);
+                variant.ReasoningText = response.Reasoning;
                 ShowNotification(InfoBarSeverity.Success, "Respuesta completada.");
             }
             else
             {
-                string partial = status == "cancelled" && !string.IsNullOrEmpty(response?.Answer)
+                string partial = (status is "cancelled" or "truncated") && !string.IsNullOrEmpty(response?.Answer)
                     ? response.Answer : sb.ToString();
                 string message = status switch
                 {
                     "cancelled" => "Generación detenida.",
+                    "truncated" when response?.TerminationReason == "context_limit" => "El modelo alcanzó el límite de contexto.",
+                    "truncated" => "El modelo alcanzó el límite de tokens de respuesta.",
                     "error" when response?.ErrorCode == "attachment_context_exceeded" => "Los archivos no caben en el contexto. Reduce o quita adjuntos; no se incluyó ninguno.",
                     "error" when response?.ErrorCode == "invalid_attachments" => "No se pudieron aceptar los adjuntos. Revisa su formato y tamaño; no se incluyó ninguno.",
                     "error" when response?.ErrorCode == "http_413" => "La solicitud es demasiado grande. Reduce o quita adjuntos y vuelve a intentarlo.",
@@ -1278,8 +1282,8 @@ public sealed partial class ChatPage : Page
         {
             string text = variant.AssistantText ?? "";
             string mainText = text;
-            string? reasoningText = null;
-            if (!variant.IsError)
+            string? reasoningText = variant.ReasoningText;
+            if (!variant.IsError && !variant.StructuredResponse)
             {
                 var cleaned = ChatMessageCleaner.Clean(text);
                 mainText = cleaned.Text;
@@ -2133,6 +2137,7 @@ public sealed partial class ChatPage : Page
             else if (msg.Role == "assistant" && lastTurn != null)
             {
                 lastTurn.Active.AssistantText = msg.Content;
+                lastTurn.Active.StructuredResponse = msg.StructuredResponse;
                 lastTurn.Active.Pending = false;
             }
         }
@@ -2212,6 +2217,8 @@ public sealed partial class ChatPage : Page
         public IReadOnlyList<DocumentSourceFile>? SourceFiles { get; set; }
         public IReadOnlyList<DocumentSourceFragment>? SourceFragments { get; set; }
         public string AssistantText { get; set; } = "";
+        public bool StructuredResponse { get; set; }
+        public string? ReasoningText { get; set; }
         public double TimeMs { get; set; }
         public bool FromCache { get; set; }
         public bool Cancelled { get; set; }

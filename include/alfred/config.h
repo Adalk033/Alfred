@@ -55,15 +55,11 @@ struct AppConfig {
     int   repeat_last_n  = 64;
 
     // --- Modo thinking del modelo ---
-    // Si true, inyecta <|think|> al inicio del system prompt.
+    // Indica la preferencia de razonamiento para las plantillas compatibles.
     bool thinking_enabled = true;
 
     // --- Warm-up tras carga del modelo ---
     bool model_warmup    = true;
-
-    // --- Cache de consultas ---
-    int query_cache_max          = 50;
-    int query_cache_ttl_seconds  = 300;
 
     // --- Carga del modelo ---
     // Si true, el modelo se carga al primer query (no al arrancar).
