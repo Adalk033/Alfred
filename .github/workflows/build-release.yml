@@ -14,7 +14,7 @@ permissions:
 
 env:
   DOTNET_VERSION: '9.0.x'
-  CUDA_VERSION: '13.2.0'
+  CUDA_VERSION: '13.5.0'
 
 jobs:
 
@@ -22,22 +22,55 @@ jobs:
   # Job 1: Compilar backend C++ con CUDA (Windows)
   # ============================================================
   build-backend:
-    runs-on: windows-latest
+    # CUDA 13.5 admite VS 2022 y 2026. La imagen de VS 2026 entra en deprecación.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
         with:
           submodules: recursive
 
       - name: Instalar CUDA Toolkit ${{ env.CUDA_VERSION }}
-        uses: Jimver/cuda-toolkit@3d45d157f327c09c04b50ee6ccdea2d9d017ec76
-        with:
-          cuda: ${{ env.CUDA_VERSION }}
-          method: 'network'
+        shell: pwsh
+        run: |
+          $version = $env:CUDA_VERSION
+          $toolset = ([version]$version).ToString(2)
+          $file = "cuda_${version}_windows_x86_64.exe"
+          $installer = Join-Path $env:RUNNER_TEMP $file
+          $url = "https://developer.download.nvidia.com/compute/cuda/$version/local_installers/$file"
+          $expectedHash = '7788A8581FE50FF29E9DF507C44A2A9D1AE3B6B0FE2DE3C7E4D8FA3C2D12F292'
+
+          curl.exe --fail --location --retry 3 --output $installer $url
+          if ($LASTEXITCODE -ne 0) { throw "No se pudo descargar CUDA $version" }
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $expectedHash) {
+            throw "SHA-256 incorrecto para $file"
+          }
+
+          $setup = Start-Process -FilePath $installer -ArgumentList '-s' -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "El instalador de CUDA terminó con código $($setup.ExitCode)" }
+          Remove-Item -LiteralPath $installer
+
+          $cudaPath = Join-Path $env:ProgramFiles "NVIDIA GPU Computing Toolkit\CUDA\v$toolset"
+          $nvcc = Join-Path $cudaPath 'bin\nvcc.exe'
+          $dump = Join-Path $cudaPath 'bin\cuobjdump.exe'
+          if (!(Test-Path -LiteralPath $nvcc -PathType Leaf) -or !(Test-Path -LiteralPath $dump -PathType Leaf)) {
+            throw "No se encontraron nvcc y cuobjdump en $cudaPath"
+          }
+          $compilerVersion = & $nvcc --version
+          if ($LASTEXITCODE -ne 0 -or ($compilerVersion -join "`n") -notmatch "\brelease $([regex]::Escape($toolset))\b") {
+            throw "nvcc no reportó CUDA $toolset"
+          }
+          $compilerVersion
+          "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
+          (Join-Path $cudaPath 'bin') >> $env:GITHUB_PATH
+          (Join-Path $cudaPath 'bin\x64') >> $env:GITHUB_PATH
 
       - name: Configurar CMake (Release + CUDA)
         shell: pwsh
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DALFRED_CUDA=ON -DGGML_CUDA=ON -DLLAMA_CUDA=ON '-DALFRED_CUDA_ARCH=75;86;89;120'
+          $toolset = ([version]$env:CUDA_VERSION).ToString(2)
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 -T "v143,cuda=$toolset" `
+            -DALFRED_CUDA=ON '-DALFRED_CUDA_ARCH=75;86;89;120'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Dump diagnostico CUDA de CMake
         shell: pwsh
@@ -304,7 +337,7 @@ jobs:
 
           Requisitos:
           - Windows 10 (19041) o superior
-          - GPU NVIDIA y controlador compatible con CUDA 13.2
+          - GPU NVIDIA y controlador compatible con CUDA $env:CUDA_VERSION
           - Arquitecturas objetivo: Turing, Ampere, Ada y Blackwell RTX
           - Sin GPU: usa la variante alfred-cpu
 
@@ -361,6 +394,6 @@ jobs:
 
             ### Requisitos
             - Windows 10 (19041+) o Windows 11
-            - GPU NVIDIA y controlador compatibles con CUDA 13.2 para aceleracion
+            - GPU NVIDIA y controlador compatibles con CUDA ${{ env.CUDA_VERSION }} para aceleracion
             - Arquitecturas incluidas: Turing, Ampere, Ada y Blackwell RTX
             - Sin GPU: usa la variante `-cpu` de esta misma release

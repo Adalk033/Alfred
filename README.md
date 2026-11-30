@@ -66,7 +66,7 @@ Current backend query logs record operational information without prompt or atta
 |---|---|
 | Backend | C++20, CMake, llama.cpp, cpp-httplib, SQLiteCpp |
 | Frontend | C#, WinUI 3, Windows App SDK 1.6, .NET 9 |
-| Acceleration | CUDA 13.2 in the GPU release; llama.cpp CPU backend otherwise |
+| Acceleration | CUDA 13.5 in the GPU release; llama.cpp CPU backend otherwise |
 | Supporting libraries | nlohmann/json, spdlog, PDFium, optional OpenSSL |
 
 ## Building from source
@@ -76,7 +76,7 @@ Current backend query logs record operational information without prompt or atta
 - Visual Studio 2022 Build Tools with the **Desktop development with C++** workload.
 - CMake 3.20 or later and Git.
 - .NET 9 SDK and MSBuild.
-- CUDA Toolkit 13.2 for a CUDA build.
+- CUDA Toolkit 13.5 for a CUDA build.
 - OpenSSL development libraries only if AES-256-GCM support is required.
 - Internet access during the first configure/restore so CMake and NuGet can fetch dependencies.
 
