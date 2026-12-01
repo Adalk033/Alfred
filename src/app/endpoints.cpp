@@ -3,6 +3,7 @@
 // ============================================================================
 // Equivalente a: OldProject/backend/core/endpoints/*
 // ============================================================================
+#include "alfred/sse_heartbeat.h"
 #include "alfred/endpoints.h"
 #include "alfred/alfred_core.h"
 #include "alfred/conversation_manager.h"
@@ -313,7 +314,11 @@ static json streaming_metrics_json(const StreamingMetrics& m) {
         {"decode_tokens_per_second", m.decode_tokens_per_second},
         {"tokens_prompt", m.tokens_prompt},
         {"tokens_generated", m.tokens_generated},
-        {"tokens_reused", m.tokens_reused}
+        {"tokens_reused", m.tokens_reused},
+        {"context_tokens", m.context_tokens}, {"max_tokens", m.max_tokens},
+        {"effective_max_tokens", std::max(0, std::min(m.max_tokens, m.context_tokens - m.tokens_prompt))},
+        {"context_remaining_tokens", std::max(0, m.context_tokens - m.tokens_prompt - m.tokens_generated)},
+        {"generation_budget_shared", "reasoning_content_tool_arguments"}
     };
 }
 
@@ -425,6 +430,14 @@ static void run_query_stream(const httplib::Request& req,
          user_revision, has_attachments, attachment_names_saved]
         (size_t /*offset*/, httplib::DataSink& sink) -> bool {
             bool stream_alive = true;
+            SseHeartbeat heartbeat;
+            auto consumer_alive = [&] {
+                if (!stream_alive || (sink.is_writable && !sink.is_writable())) return false;
+                stream_alive = heartbeat.poll([&](std::string_view comment) {
+                    return sink.write(comment.data(), comment.size());
+                });
+                return stream_alive;
+            };
             auto write_event = [&sink, &stream_alive](const std::string& evt, const json& data) -> bool {
                 std::string out = sse_event(evt, data);
                 stream_alive = stream_alive && sink.write(out.data(), out.size());
@@ -448,7 +461,7 @@ static void run_query_stream(const httplib::Request& req,
             int64_t final_revision = user_revision;
             try {
                 result = core.query_streaming(captured_full, on_started, on_token, captured_conv_id, has_attachments,
-                    [&] { return stream_alive && (!sink.is_writable || sink.is_writable()); });
+                    consumer_alive);
                 if (sink.is_writable && !sink.is_writable()) stream_alive = false;
                 if (!stream_alive || result.interrupted) status = "interrupted";
                 else if (result.cancelled) status = "cancelled";
@@ -504,6 +517,7 @@ static void run_query_stream(const httplib::Request& req,
             done_payload["cancelled"] = result.cancelled;
             done_payload["time_ms"] = result.total_time_ms;
             done_payload["metrics"] = streaming_metrics_json(result.metrics);
+            done_payload["sse_heartbeats"] = heartbeat.count();
             done_payload["status"] = status;
             done_payload["user_turn_saved"] = user_revision >= 0;
             done_payload["attachment_names_saved"] = attachment_names_saved && final_revision >= 0;
@@ -650,6 +664,14 @@ void handle_query_agent_stream(const httplib::Request& req,
          captured_results = std::move(tool_results), user_revision]
         (size_t /*offset*/, httplib::DataSink& sink) -> bool {
             bool stream_alive = true;
+            SseHeartbeat heartbeat;
+            auto consumer_alive = [&] {
+                if (!stream_alive || (sink.is_writable && !sink.is_writable())) return false;
+                stream_alive = heartbeat.poll([&](std::string_view comment) {
+                    return sink.write(comment.data(), comment.size());
+                });
+                return stream_alive;
+            };
             auto write_event = [&](const std::string& event,
                                    const json& data) -> bool {
                 if (sink.is_writable && !sink.is_writable()) return false;
@@ -681,7 +703,7 @@ void handle_query_agent_stream(const httplib::Request& req,
                 result = core.query_agent_streaming(
                     captured_question, captured_tools, captured_results, on_started, on_token, on_tool_call,
                     captured_conversation_id, has_attachments,
-                    [&] { return stream_alive && (!sink.is_writable || sink.is_writable()); }, user_revision);
+                    consumer_alive, user_revision);
                 if (stream_alive && user_revision && generation_finished(result.termination.end) &&
                     !result.is_error && !result.answer.empty() && result.tool_calls.empty() &&
                     (!sink.is_writable || sink.is_writable())) {
@@ -718,6 +740,7 @@ void handle_query_agent_stream(const httplib::Request& req,
                     (generation_truncated(result.termination.end) ? "length" :
                      result.tool_calls.empty() ? "stop" : "tool_calls")},
             };
+            done["sse_heartbeats"] = heartbeat.count();
             add_termination(done, result.termination);
             if (!result.error_code.empty()) done["error_code"] = result.error_code;
             if (!captured_conversation_id.empty())
@@ -857,6 +880,11 @@ void handle_set_user_setting(const httplib::Request& req, httplib::Response& res
     std::string value = body.value("value", "");
     if (key.empty()) { json_error(res, 400, "Campo 'key' requerido"); return; }
 
+    if (key == "response_language" && (value.empty() || value.size() > 48 ||
+        value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ -") != std::string::npos)) {
+        json_error(res, 400, "response_language requiere auto o un nombre de idioma de hasta 48 caracteres ASCII");
+        return;
+    }
     DBManager::instance().set_user_setting(key, value);
 
     // Actualizar config en runtime si es perfil de usuario o personalizacion
@@ -871,6 +899,7 @@ void handle_set_user_setting(const httplib::Request& req, httplib::Response& res
         cfg.response_tone = value.empty() ? std::string{"professional"} : value;
     else if (key == "custom_instructions")
         cfg.custom_instructions = value;
+    else if (key == "response_language") cfg.response_language = value;
 
     json_ok(res, {{"status", "saved"}});
 }
@@ -890,6 +919,7 @@ void handle_delete_user_setting(const httplib::Request& req, httplib::Response& 
     else if (key == "assistant_name")       cfg.assistant_name = "Alfred";
     else if (key == "response_tone")       cfg.response_tone  = "professional";
     else if (key == "custom_instructions") cfg.custom_instructions.clear();
+    else if (key == "response_language")    cfg.response_language = "auto";
 
     json_ok(res, {{"status", "deleted"}});
 }
@@ -1126,6 +1156,7 @@ void handle_model_status(const httplib::Request& /*req*/, httplib::Response& res
     if (runtime) {
         data["runtime"] = {
             {"n_ctx", runtime->n_ctx}, {"n_batch", runtime->n_batch},
+            {"max_tokens", runtime->max_tokens},
             {"n_ubatch", runtime->n_ubatch},
             {"gpu_layers_requested", runtime->gpu_layers_requested},
             {"gpu_layers_estimated", runtime->gpu_layers_estimated},
@@ -1446,7 +1477,21 @@ void handle_token_budget(const httplib::Request& req, httplib::Response& res,
     }
 
     std::vector<FileTokenInfo> files;
+    std::vector<ToolSpec> budget_tools;
     std::string tools_text;
+    if (body.contains("tools")) {
+        const auto& specs = body["tools"];
+        if (!specs.is_array() || specs.size() > 128 || std::any_of(specs.begin(), specs.end(), [](const json& item) {
+            return !item.is_object() || !item.contains("name") || !item["name"].is_string() || item["name"].get<std::string>().empty() ||
+                (item.contains("description") && !item["description"].is_string()) ||
+                (item.contains("input_schema") && !item["input_schema"].is_object() && !item["input_schema"].is_boolean());
+        })) {
+            json_error(res, 400, "tools requiere hasta 128 definiciones validas");
+            return;
+        }
+        budget_tools = parse_tools(specs);
+        tools_text = specs.dump();
+    }
 
     auto budget = TokenAccountant::instance().compute(
         core.llm(), context_max, reserved_for_reply,
@@ -1456,6 +1501,8 @@ void handle_token_budget(const httplib::Request& req, httplib::Response& res,
     response["adjuntos_exceden_contexto"] = nullptr;
     response["tokenizer_disponible"] = tokenizer_available && core.llm().is_loaded();
     auto chat_request = core.make_chat_request(full_draft, conv_id, false);
+    chat_request.tools = budget_tools;
+    if (body.contains("tools")) response["tools_count"] = budget_tools.size();
     if (const int exact = tokenizer_available ? core.llm().count_chat_tokens(chat_request) : -1; exact >= 0) {
         response["prompt_tokens_rendered"] = exact;
         response["total_tokens_usados"] = exact;

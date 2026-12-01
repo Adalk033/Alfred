@@ -37,6 +37,8 @@ struct StreamingMetrics {
     int tokens_prompt = 0;
     int tokens_generated = 0;
     int tokens_reused = 0;
+    int context_tokens = 0;
+    int max_tokens = 0;
 };
 
 struct QueryResult {

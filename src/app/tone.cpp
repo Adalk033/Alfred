@@ -9,24 +9,24 @@ namespace alfred {
 ToneSpec resolve_tone(const std::string& key) {
     static const std::unordered_map<std::string, ToneSpec> MAP = {
         {"professional", {
-            "Usa lenguaje formal, preciso y profesional. "
-            "Estructura las respuestas con claridad y evita coloquialismos."
+            "Use a formal, precise and professional tone. "
+            "Structure answers clearly and avoid colloquialisms. Tone does not select the response language."
         }},
         {"friendly", {
-            "Responde con un tono cercano y amigable, sin perder rigor. "
-            "Puedes usar ejemplos cotidianos y un trato calido."
+            "Use a warm, friendly tone while remaining accurate. "
+            "Use everyday examples when helpful. Tone does not select the response language."
         }},
         {"concise", {
-            "Se muy breve: evita rodeos, usa frases cortas y ve al grano. "
-            "Maximo 3 a 5 oraciones salvo que se pida explicitamente lo contrario."
+            "Be brief: use short sentences and get to the point. "
+            "Use at most 3 to 5 sentences unless the user requests otherwise. Tone does not select the response language."
         }},
         {"detailed", {
-            "Proporciona explicaciones exhaustivas, con contexto, sub-secciones "
-            "y ejemplos cuando sean utiles para que la respuesta sea completa."
+            "Give thorough explanations with context, subsections and examples when useful. "
+            "Tone does not select the response language."
         }},
         {"creative", {
-            "Aporta variedad, analogias y perspectivas novedosas. "
-            "Sientete libre de explorar enfoques poco convencionales y comparaciones ilustrativas."
+            "Offer variety, analogies and novel perspectives. Explore unconventional approaches and useful comparisons. "
+            "Tone does not select the response language."
         }},
     };
 

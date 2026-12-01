@@ -3,7 +3,7 @@
 // ============================================================================
 // Equivalente a: OldProject/backend/core/config.py
 // Contiene la configuracion de la aplicacion y los templates de prompt
-// que el LLM usa para generar respuestas en espanol.
+// que el LLM usa para seguir el idioma de la solicitud actual.
 // ============================================================================
 #pragma once
 
@@ -78,10 +78,11 @@ struct AppConfig {
     // --- Personalizacion del asistente (cargado de DB) ---
     std::string assistant_name     = "Alfred";
     std::string response_tone      = "professional";
+    std::string response_language  = "auto";
     std::string custom_instructions;
 };
 
-// Plantilla de prompt (respuestas siempre en espanol)
+// Language policy is independent of interface and artifact language.
 extern const std::string PROMPT_TEMPLATE_NO_DOCUMENTS;
 
 // Singleton de configuracion

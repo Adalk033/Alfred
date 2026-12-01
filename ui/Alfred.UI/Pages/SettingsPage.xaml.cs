@@ -186,6 +186,7 @@ public sealed partial class SettingsPage : Page
         // Cargar personalizacion
         AssistantNameBox.Text = settings.GetValueOrDefault("assistant_name", "Alfred");
         CustomInstructionsBox.Text = settings.GetValueOrDefault("custom_instructions", "");
+        ResponseLanguageBox.Text = settings.GetValueOrDefault("response_language", "auto");
 
         // Tono de respuesta
         string tone = settings.GetValueOrDefault("response_tone", "professional");
@@ -423,7 +424,8 @@ public sealed partial class SettingsPage : Page
             var settings = new List<(string Key, string Value, string Label)>
             {
                 ("assistant_name", assistantName, "nombre del asistente"),
-                ("custom_instructions", CustomInstructionsBox.Text, "instrucciones")
+                ("custom_instructions", CustomInstructionsBox.Text, "instrucciones"),
+                ("response_language", string.IsNullOrWhiteSpace(ResponseLanguageBox.Text) ? "auto" : ResponseLanguageBox.Text.Trim(), "idioma de respuesta")
             };
             if (ToneCombo.SelectedItem is ComboBoxItem toneItem)
                 settings.Add(("response_tone", toneItem.Tag?.ToString() ?? "professional", "tono"));

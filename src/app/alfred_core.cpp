@@ -153,6 +153,7 @@ bool AlfredCore::initialize() {
     if (auto v = db.get_user_setting("assistant_name");      v && !v->empty()) cfg.assistant_name      = *v;
     if (auto v = db.get_user_setting("response_tone");       v && !v->empty()) cfg.response_tone       = *v;
     if (auto v = db.get_user_setting("custom_instructions"); v)                cfg.custom_instructions = *v;
+    if (auto v = db.get_user_setting("response_language"); v && !v->empty()) cfg.response_language = *v;
 
     initialized_ = true;
     log_info("=== Alfred Core inicializado correctamente ===");
@@ -491,14 +492,17 @@ std::string AlfredCore::apply_user_profile(const std::string& prompt, bool inclu
     const ToneSpec tone = resolve_tone(cfg.response_tone);
 
     replace_all(result, "{ASSISTANT_NAME}", assistant);
-    replace_all(result, "{USER_NAME}", cfg.user_name.empty() ? "Usuario" : cfg.user_name);
-    replace_all(result, "{USER_AGE}", cfg.user_age.empty() ? "No especificada" : cfg.user_age);
-    replace_all(result, "{USER_OCCUPATION}", cfg.user_occupation.empty() ? "No especificada" : cfg.user_occupation);
-    replace_all(result, "{ABOUT_USER}", cfg.about_user.empty() ? "No especificado" : cfg.about_user);
+    replace_all(result, "{USER_NAME}", cfg.user_name.empty() ? "User" : cfg.user_name);
+    replace_all(result, "{USER_AGE}", cfg.user_age.empty() ? "Not specified" : cfg.user_age);
+    replace_all(result, "{USER_OCCUPATION}", cfg.user_occupation.empty() ? "Not specified" : cfg.user_occupation);
+    replace_all(result, "{ABOUT_USER}", cfg.about_user.empty() ? "Not specified" : cfg.about_user);
     replace_all(result, "{CURRENT_TIME}", include_clock ? "Current date and time: " + get_current_datetime() + "\n\n" : "");
     replace_all(result, "{TONE_DIRECTIVE}", tone.directive);
+    replace_all(result, "{RESPONSE_LANGUAGE}", cfg.response_language == "auto" || cfg.response_language.empty()
+        ? "Auto (no mandatory preference unless explicitly specified in the user's custom instructions)"
+        : cfg.response_language);
     replace_all(result, "{CUSTOM_INSTRUCTIONS}",
-                cfg.custom_instructions.empty() ? "(ninguna)" : cfg.custom_instructions);
+                cfg.custom_instructions.empty() ? "(none)" : cfg.custom_instructions);
     return result;
 }
 
@@ -607,6 +611,8 @@ QueryResult AlfredCore::run_chat(const ChatRequest& request, StartedCallback on_
     result.metrics.tokens_prompt = inference.tokens_prompt;
     result.metrics.tokens_generated = inference.tokens_generated;
     result.metrics.tokens_reused = inference.tokens_reused;
+    result.metrics.context_tokens = inference.context_tokens;
+    result.metrics.max_tokens = inference.max_tokens;
     result.total_time_ms = elapsed();
     return result;
 }

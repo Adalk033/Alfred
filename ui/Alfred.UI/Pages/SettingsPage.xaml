@@ -63,6 +63,8 @@
                     <ComboBoxItem Content="Profesional" Tag="professional" />
                     <ComboBoxItem Content="Amigable"    Tag="friendly" />
                 </ComboBox>
+                <TextBox x:Name="ResponseLanguageBox" Header="Idioma de respuesta (auto o nombre del idioma)" Text="auto" MaxLength="48" />
+                <TextBlock Text="auto sigue el idioma de la solicitud actual. El contenido generado usa el idioma que solicites. La interfaz conserva su idioma." TextWrapping="Wrap" />
                 <TextBox x:Name="CustomInstructionsBox" Header="Instrucciones" />
                 <Button Content="Guardar personalización" Style="{StaticResource AccentButtonStyle}" Click="OnSavePersonalization" />
             </StackPanel>
