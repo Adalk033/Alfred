@@ -13,7 +13,6 @@
 #include <thread>
 #include <chrono>
 #include <unordered_map>
-#include <list>
 #include <optional>
 #include <nlohmann/json.hpp>
 
@@ -38,10 +37,14 @@ struct StreamingMetrics {
     int tokens_prompt = 0;
     int tokens_generated = 0;
     int tokens_reused = 0;
+    int context_tokens = 0;
+    int max_tokens = 0;
 };
 
 struct QueryResult {
+    GenerationStatus termination;
     std::string answer;
+    std::string reasoning;
     bool from_cache = false;
     bool cancelled = false;         // true si el usuario cancelo el streaming
     bool is_error = false;          // true si la generacion fallo (no persistir)
@@ -80,7 +83,8 @@ public:
     QueryResult query_streaming(const std::string& question,
                                  StartedCallback on_started,
                                  TokenStreamCallback on_token,
-                                 const std::string& conversation_id = "", bool has_attachments = false);
+                                 const std::string& conversation_id = "", bool has_attachments = false,
+                                 const std::function<bool()>& consumer_alive = {});
 
     // Cancela un query streaming en curso. Si request_id == 0, cancela el
     // activo sin importar id. Devuelve true si habia algo que cancelar.
@@ -91,14 +95,9 @@ public:
     // cliente conserva el control, sandbox y aprobaciones de cada escritura.
     using ToolCallStreamCallback = std::function<bool(const ToolCall&)>;
 
-    struct AgentResult {
-        std::string answer;
+    struct AgentResult : QueryResult {
         std::vector<ToolCall> tool_calls;
-        bool cancelled = false;
-        bool is_error = false;
-        std::string error_code;
-        StreamingMetrics metrics;
-        double total_time_ms = 0.0;
+        std::string transcript;
     };
 
     AgentResult query_agent_streaming(
@@ -108,7 +107,8 @@ public:
         StartedCallback on_started,
         TokenStreamCallback on_token,
         ToolCallStreamCallback on_tool_call,
-        const std::string& conversation_id = "", bool has_attachments = false);
+        const std::string& conversation_id = "", bool has_attachments = false,
+        const std::function<bool()>& consumer_alive = {}, std::optional<int64_t> revision = std::nullopt);
 
     // Cambiar modelo LLM
     ModelChangeResult change_model(const std::string& model_path);
@@ -137,6 +137,8 @@ public:
     // tono y custom_instructions. Uso publico: token accounting coherente
     // con lo que realmente se envia al modelo.
     std::string resolve_system_prompt(const std::string& template_str);
+    ChatRequest make_chat_request(const std::string& question, const std::string& conversation_id,
+                                  bool has_attachments);
 
 private:
     std::unique_ptr<LLMEngine> llm_;
@@ -152,36 +154,24 @@ private:
     std::mutex streaming_execution_mutex_;
     std::unordered_map<uint64_t, std::shared_ptr<std::atomic<bool>>> active_cancel_flags_;
 
-    // ------------------------------------------------------------------
-    // Cache LRU de respuestas (la que anuncia el README). Solo para queries
-    // sin conversacion (stateless): clave = hash(modelo + pregunta + params).
-    // TTL y capacidad configurables (query_cache_*). max=0 la deshabilita.
-    // ------------------------------------------------------------------
-    struct CacheEntry {
-        std::string answer;
-        std::chrono::steady_clock::time_point stored_at;
-        std::list<size_t>::iterator lru_it;
+    struct AgentTurn {
+        ChatRequest request;
+        std::string conversation_id;
+        std::string model_name;
+        std::vector<ToolCall> pending;
+        json transcript = json::array();
+        std::optional<int64_t> revision;
+        std::chrono::steady_clock::time_point issued;
+        int rounds = 0;
     };
-    std::mutex cache_mutex_;
-    std::unordered_map<size_t, CacheEntry> query_cache_;
-    std::list<size_t> query_cache_lru_;
-
-    size_t cache_key(const std::string& question) const;
-    // Devuelve la respuesta cacheada valida (dentro del TTL) o nullopt.
-    std::optional<std::string> cache_lookup(size_t key);
-    void cache_store(size_t key, const std::string& answer);
-
-    // Generar respuesta (conocimiento general)
-    QueryResult generate_response(const std::string& question,
-                                   const std::string& conversation_context, bool has_attachments);
-
-    // Construir prompt con plantilla
-    std::string build_prompt(const std::string& template_str,
-                              const std::string& context,
-                              const std::string& question);
+    std::mutex agent_mutex_;
+    std::unordered_map<std::string, AgentTurn> agent_turns_;
+    QueryResult run_chat(const ChatRequest& request, StartedCallback on_started,
+                         TokenStreamCallback on_token, const std::function<bool()>& consumer_alive,
+                         std::vector<ToolCall>* tool_calls = nullptr, std::string* model_name = nullptr);
 
     // Sustituir variables de perfil de usuario en prompt
-    std::string apply_user_profile(const std::string& prompt);
+    std::string apply_user_profile(const std::string& prompt, bool include_clock = true);
 
     // --- Lazy loading del modelo ---
     std::string             pending_model_path_;       // ruta del modelo a cargar en demanda

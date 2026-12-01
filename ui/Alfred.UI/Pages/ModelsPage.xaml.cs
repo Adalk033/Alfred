@@ -424,6 +424,14 @@ public sealed partial class ModelsPage : Page
 
         var status = await _api.GetModelStatusAsync();
         RuntimeStatus.Visibility = Visibility.Collapsed;
+        ThinkingEnabledToggle.IsEnabled = status?.Chat?.Reasoning is null or "toggle" or "effort";
+        ThinkingEnabledToggle.Header = status?.Chat?.Reasoning switch
+        {
+            "effort" => "Esfuerzo de razonamiento predeterminado",
+            "always_on" => "Razonamiento obligatorio del modelo",
+            "unavailable" => "Razonamiento no identificado",
+            _ => "Razonamiento"
+        };
         if (status != null)
         {
             LlmStatus.Text = status.LlmLoaded
@@ -433,6 +441,12 @@ public sealed partial class ModelsPage : Page
             if (status.LlmLoaded && status.Runtime is { } runtime)
             {
                 var parts = new List<string>();
+                if (status.Chat is { } chat)
+                {
+                    if (!string.IsNullOrEmpty(chat.Architecture)) parts.Add(chat.Architecture);
+                    parts.Add(chat.PromptFormat == "gguf_jinja" ? "Plantilla GGUF" : "Modo completado");
+                    if (chat.ToolCalls) parts.Add("Herramientas nativas");
+                }
                 if (runtime.Mode == "cpu") parts.Add("Modo CPU");
                 else if (runtime.Mode == "gpu_requested") parts.Add("Se solicitó aceleración GPU");
                 if (runtime.NCtx is > 0) parts.Add($"Contexto aplicado: {runtime.NCtx.Value:N0} tokens");

@@ -95,6 +95,13 @@ void DBManager::initialize(const std::string& db_path) {
             g_db->exec("ALTER TABLE conversation_messages ADD COLUMN attachment_names_format INTEGER NOT NULL DEFAULT 1");
             g_db->exec("PRAGMA user_version=3");
         }
+        g_db->exec(R"(
+            CREATE TABLE IF NOT EXISTS conversation_agent_transcripts (
+                message_id INTEGER PRIMARY KEY REFERENCES conversation_messages(id) ON DELETE CASCADE,
+                content TEXT NOT NULL,
+                content_format INTEGER NOT NULL
+            )
+        )");
         migration.commit();
         // WAL modifica persistentemente la base; activarlo solo despues del commit.
         g_db->exec("PRAGMA journal_mode=WAL");
@@ -112,6 +119,7 @@ bool DBManager::encryption_key_required() {
     SQLite::Statement q(*g_db, R"(
         SELECT EXISTS(SELECT 1 FROM conversation_messages WHERE content_format IN (0,2))
             OR EXISTS(SELECT 1 FROM conversation_messages WHERE attachment_names_format=2)
+            OR EXISTS(SELECT 1 FROM conversation_agent_transcripts WHERE content_format=2)
             OR EXISTS(SELECT 1 FROM memory WHERE value_format IN (0,2))
             OR EXISTS(SELECT 1 FROM user_settings WHERE key IN ('user_name','user_age','profile_picture') AND value_format IN (0,2))
             OR EXISTS(SELECT 1 FROM app_settings WHERE key='encryption_enabled' AND value='1')
@@ -126,6 +134,7 @@ void DBManager::validate_encryption_key() {
     SQLite::Statement q(*g_db, R"(
         SELECT content FROM conversation_messages WHERE content_format=2
         UNION ALL SELECT attachment_names FROM conversation_messages WHERE attachment_names_format=2
+        UNION ALL SELECT content FROM conversation_agent_transcripts WHERE content_format=2
         UNION ALL SELECT value FROM memory WHERE value_format=2
         UNION ALL SELECT value FROM user_settings WHERE value_format=2
     )");
@@ -528,7 +537,8 @@ static std::string normalize_attachment_names(const std::string& names, const st
 int64_t DBManager::add_message(const std::string& conversation_id, const std::string& role,
                              const std::string& content, const std::string& metadata,
                              std::optional<int64_t> expected_revision,
-                             const std::string& attachment_names_json) {
+                             const std::string& attachment_names_json,
+                             const std::string& agent_transcript) {
     std::lock_guard<std::mutex> lock(db_mutex_);
     SQLite::Transaction tx(*g_db, SQLite::TransactionBehavior::IMMEDIATE);
     SQLite::Statement existing(*g_db, "SELECT revision FROM conversation_threads WHERE id = ?");
@@ -554,6 +564,15 @@ int64_t DBManager::add_message(const std::string& conversation_id, const std::st
     query.bind(7, encoded_names.first);
     query.bind(8, encoded_names.second);
     query.exec();
+
+    if (!agent_transcript.empty()) {
+        const auto transcript = enc.encode_record(agent_transcript);
+        SQLite::Statement save(*g_db, "INSERT INTO conversation_agent_transcripts (message_id, content, content_format) VALUES (?, ?, ?)");
+        save.bind(1, g_db->getLastInsertRowid());
+        save.bind(2, transcript.first);
+        save.bind(3, transcript.second);
+        save.exec();
+    }
 
     SQLite::Statement update(*g_db,
         "UPDATE conversation_threads SET updated_at = ?, revision = revision + 1 WHERE id = ?");
@@ -667,7 +686,7 @@ ReplaceMessagesResult DBManager::replace_messages(const std::string& id, int64_t
     size_t prefix = 0;
     int64_t last_preserved_id = 0;
     {
-        SQLite::Statement old(*g_db, "SELECT id, role, content, content_format, attachment_names, attachment_names_format FROM conversation_messages WHERE conversation_id = ? ORDER BY id ASC");
+        SQLite::Statement old(*g_db, "SELECT id, role, content, content_format, attachment_names, attachment_names_format, metadata FROM conversation_messages WHERE conversation_id = ? ORDER BY id ASC");
         old.bind(1, id);
         while (prefix < messages.size() && old.executeStep()) {
             const std::string role = old.getColumn(1).getString();
@@ -677,7 +696,8 @@ ReplaceMessagesResult DBManager::replace_messages(const std::string& id, int64_t
             const auto new_names = names_supplied
                 ? normalize_attachment_names(messages[prefix].attachment_names_json, messages[prefix].role)
                 : std::string{};
-            if (role == "assistant") content = extract_final_response_text(content);
+            if (role == "assistant" && old.getColumn(6).getString() != "structured_chat")
+                content = extract_final_response_text(content);
             if (role != messages[prefix].role || content != messages[prefix].content ||
                 (names_supplied && old_names != new_names)) break;
             last_preserved_id = old.getColumn(0).getInt64();

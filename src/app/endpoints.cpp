@@ -3,6 +3,7 @@
 // ============================================================================
 // Equivalente a: OldProject/backend/core/endpoints/*
 // ============================================================================
+#include "alfred/sse_heartbeat.h"
 #include "alfred/endpoints.h"
 #include "alfred/alfred_core.h"
 #include "alfred/conversation_manager.h"
@@ -257,6 +258,13 @@ static bool build_attached_question(const json& body, const std::string& questio
     return true;
 }
 
+static void add_termination(json& payload, const GenerationStatus& termination) {
+    payload["termination_reason"] = generation_end_name(termination.end);
+    if (termination.terminal_token) payload["terminal_token"] = *termination.terminal_token;
+    if (!termination.prompt_format.empty()) payload["prompt_format"] = termination.prompt_format;
+    if (!termination.diagnostics.is_null()) payload["inference_diagnostics"] = termination.diagnostics;
+}
+
 void handle_query(const httplib::Request& req, httplib::Response& res,
                   AlfredCore& core) {
     json body;
@@ -283,6 +291,10 @@ void handle_query(const httplib::Request& req, httplib::Response& res,
 
     json data;
     data["answer"] = result.answer;
+    add_termination(data, result.termination);
+    data["reasoning"] = result.reasoning;
+    data["status"] = result.is_error ? "error" : generation_truncated(result.termination.end) ? "truncated" : "completed";
+    if (!result.error_code.empty()) data["error_code"] = result.error_code;
     data["from_cache"] = result.from_cache;
     data["time_ms"] = result.total_time_ms;
     json_ok(res, data);
@@ -302,7 +314,11 @@ static json streaming_metrics_json(const StreamingMetrics& m) {
         {"decode_tokens_per_second", m.decode_tokens_per_second},
         {"tokens_prompt", m.tokens_prompt},
         {"tokens_generated", m.tokens_generated},
-        {"tokens_reused", m.tokens_reused}
+        {"tokens_reused", m.tokens_reused},
+        {"context_tokens", m.context_tokens}, {"max_tokens", m.max_tokens},
+        {"effective_max_tokens", std::max(0, std::min(m.max_tokens, m.context_tokens - m.tokens_prompt))},
+        {"context_remaining_tokens", std::max(0, m.context_tokens - m.tokens_prompt - m.tokens_generated)},
+        {"generation_budget_shared", "reasoning_content_tool_arguments"}
     };
 }
 
@@ -414,6 +430,14 @@ static void run_query_stream(const httplib::Request& req,
          user_revision, has_attachments, attachment_names_saved]
         (size_t /*offset*/, httplib::DataSink& sink) -> bool {
             bool stream_alive = true;
+            SseHeartbeat heartbeat;
+            auto consumer_alive = [&] {
+                if (!stream_alive || (sink.is_writable && !sink.is_writable())) return false;
+                stream_alive = heartbeat.poll([&](std::string_view comment) {
+                    return sink.write(comment.data(), comment.size());
+                });
+                return stream_alive;
+            };
             auto write_event = [&sink, &stream_alive](const std::string& evt, const json& data) -> bool {
                 std::string out = sse_event(evt, data);
                 stream_alive = stream_alive && sink.write(out.data(), out.size());
@@ -436,14 +460,15 @@ static void run_query_stream(const httplib::Request& req,
             std::string error_code;
             int64_t final_revision = user_revision;
             try {
-                result = core.query_streaming(captured_full, on_started, on_token, captured_conv_id, has_attachments);
+                result = core.query_streaming(captured_full, on_started, on_token, captured_conv_id, has_attachments,
+                    consumer_alive);
                 if (sink.is_writable && !sink.is_writable()) stream_alive = false;
                 if (!stream_alive || result.interrupted) status = "interrupted";
                 else if (result.cancelled) status = "cancelled";
                 else if (result.is_error) {
                     status = "error";
                     error_code = result.error_code.empty() ? "generation_failed" : result.error_code;
-                }
+                } else if (generation_truncated(result.termination.end)) status = "truncated";
             } catch (const std::exception&) {
                 status = "error";
                 error_code = "generation_failed";
@@ -452,10 +477,10 @@ static void run_query_stream(const httplib::Request& req,
                 error_code = "generation_failed";
             }
 
-            if (!captured_conv_id.empty() && stream_alive && status == "completed" && !result.answer.empty()) {
+            if (!captured_conv_id.empty() && stream_alive && status == "completed" && generation_finished(result.termination.end) && !result.answer.empty()) {
                 try {
                     final_revision = ConversationManager::instance().add_message(
-                        captured_conv_id, "assistant", extract_final_response_text(result.answer), "", user_revision);
+                        captured_conv_id, "assistant", result.answer, "structured_chat", user_revision);
                     if (final_revision == MESSAGE_REVISION_CONFLICT || final_revision == MESSAGE_CONVERSATION_NOT_FOUND) {
                         status = "error";
                         error_code = "conversation_conflict";
@@ -486,10 +511,13 @@ static void run_query_stream(const httplib::Request& req,
             }
             json done_payload;
             done_payload["answer"] = result.answer;
+            done_payload["reasoning"] = result.reasoning;
+            add_termination(done_payload, result.termination);
             done_payload["from_cache"] = result.from_cache;
             done_payload["cancelled"] = result.cancelled;
             done_payload["time_ms"] = result.total_time_ms;
             done_payload["metrics"] = streaming_metrics_json(result.metrics);
+            done_payload["sse_heartbeats"] = heartbeat.count();
             done_payload["status"] = status;
             done_payload["user_turn_saved"] = user_revision >= 0;
             done_payload["attachment_names_saved"] = attachment_names_saved && final_revision >= 0;
@@ -609,9 +637,14 @@ void handle_query_agent_stream(const httplib::Request& req,
     std::string attachment_names_json;
     if (!build_attached_question(body, question, full_question, res, &attachment_names_json)) return;
 
+    const auto expected_revision = conversation_id.empty() ? std::nullopt
+        : DBManager::instance().get_conversation_revision(conversation_id);
+    if (!conversation_id.empty() && !expected_revision) { json_error(res, 404, "Conversacion no encontrada"); return; }
+    auto user_revision = expected_revision;
     if (!conversation_id.empty() && !question.empty() && tool_results.empty()) {
-        ConversationManager::instance().add_message(
-            conversation_id, "user", question, "", std::nullopt, attachment_names_json);
+        user_revision = ConversationManager::instance().add_message(
+            conversation_id, "user", question, "", expected_revision, attachment_names_json);
+        if (*user_revision < 0) { json_error(res, 409, "Revision de conversacion obsoleta"); return; }
     }
 
     log_info("Consulta de agente recibida | tools=" + std::to_string(tools.size()) +
@@ -628,9 +661,17 @@ void handle_query_agent_stream(const httplib::Request& req,
          captured_conversation_id = conversation_id,
          has_attachments = body.contains("attached_files") && body["attached_files"].is_array() && !body["attached_files"].empty(),
          captured_tools = std::move(tools),
-         captured_results = std::move(tool_results)]
+         captured_results = std::move(tool_results), user_revision]
         (size_t /*offset*/, httplib::DataSink& sink) -> bool {
             bool stream_alive = true;
+            SseHeartbeat heartbeat;
+            auto consumer_alive = [&] {
+                if (!stream_alive || (sink.is_writable && !sink.is_writable())) return false;
+                stream_alive = heartbeat.poll([&](std::string_view comment) {
+                    return sink.write(comment.data(), comment.size());
+                });
+                return stream_alive;
+            };
             auto write_event = [&](const std::string& event,
                                    const json& data) -> bool {
                 if (sink.is_writable && !sink.is_writable()) return false;
@@ -657,22 +698,26 @@ void handle_query_agent_stream(const httplib::Request& req,
                 return stream_alive;
             };
 
-            const AlfredCore::AgentResult result = core.query_agent_streaming(
-                captured_question,
-                captured_tools,
-                captured_results,
-                on_started,
-                on_token,
-                on_tool_call,
-                captured_conversation_id, has_attachments);
-
-            if (!captured_conversation_id.empty() && !result.cancelled &&
-                !result.is_error && !result.answer.empty() &&
-                result.tool_calls.empty()) {
-                ConversationManager::instance().add_message(
-                    captured_conversation_id,
-                    "assistant",
-                    extract_final_response_text(result.answer));
+            AlfredCore::AgentResult result;
+            try {
+                result = core.query_agent_streaming(
+                    captured_question, captured_tools, captured_results, on_started, on_token, on_tool_call,
+                    captured_conversation_id, has_attachments,
+                    consumer_alive, user_revision);
+                if (stream_alive && user_revision && generation_finished(result.termination.end) &&
+                    !result.is_error && !result.answer.empty() && result.tool_calls.empty() &&
+                    (!sink.is_writable || sink.is_writable())) {
+                    const auto revision = DBManager::instance().add_message(
+                        captured_conversation_id, "assistant", result.answer, "structured_chat", user_revision,
+                        "[]", result.transcript);
+                    if (revision < 0) {
+                        result.is_error = true;
+                        result.error_code = "conversation_conflict";
+                    }
+                }
+            } catch (const std::exception&) {
+                result.is_error = true;
+                result.error_code = "generation_failed";
             }
 
             json tool_calls = json::array();
@@ -686,13 +731,17 @@ void handle_query_agent_stream(const httplib::Request& req,
 
             json done = {
                 {"answer", result.answer},
+                {"reasoning", result.reasoning},
                 {"cancelled", result.cancelled},
                 {"time_ms", result.total_time_ms},
                 {"metrics", streaming_metrics_json(result.metrics)},
                 {"tool_calls", std::move(tool_calls)},
-                {"finish_reason", result.cancelled ? "cancelled" : result.is_error ? "error" :
-                    (result.tool_calls.empty() ? "stop" : "tool_calls")},
+                {"finish_reason", result.cancelled ? "cancelled" : result.interrupted ? "interrupted" : result.is_error ? "error" :
+                    (generation_truncated(result.termination.end) ? "length" :
+                     result.tool_calls.empty() ? "stop" : "tool_calls")},
             };
+            done["sse_heartbeats"] = heartbeat.count();
+            add_termination(done, result.termination);
             if (!result.error_code.empty()) done["error_code"] = result.error_code;
             if (!captured_conversation_id.empty())
                 done["conversation_id"] = captured_conversation_id;
@@ -831,6 +880,11 @@ void handle_set_user_setting(const httplib::Request& req, httplib::Response& res
     std::string value = body.value("value", "");
     if (key.empty()) { json_error(res, 400, "Campo 'key' requerido"); return; }
 
+    if (key == "response_language" && (value.empty() || value.size() > 48 ||
+        value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ -") != std::string::npos)) {
+        json_error(res, 400, "response_language requiere auto o un nombre de idioma de hasta 48 caracteres ASCII");
+        return;
+    }
     DBManager::instance().set_user_setting(key, value);
 
     // Actualizar config en runtime si es perfil de usuario o personalizacion
@@ -845,6 +899,7 @@ void handle_set_user_setting(const httplib::Request& req, httplib::Response& res
         cfg.response_tone = value.empty() ? std::string{"professional"} : value;
     else if (key == "custom_instructions")
         cfg.custom_instructions = value;
+    else if (key == "response_language") cfg.response_language = value;
 
     json_ok(res, {{"status", "saved"}});
 }
@@ -864,6 +919,7 @@ void handle_delete_user_setting(const httplib::Request& req, httplib::Response& 
     else if (key == "assistant_name")       cfg.assistant_name = "Alfred";
     else if (key == "response_tone")       cfg.response_tone  = "professional";
     else if (key == "custom_instructions") cfg.custom_instructions.clear();
+    else if (key == "response_language")    cfg.response_language = "auto";
 
     json_ok(res, {{"status", "deleted"}});
 }
@@ -1092,6 +1148,7 @@ void handle_model_status(const httplib::Request& /*req*/, httplib::Response& res
     data["llm_loaded"] = loaded;
     data["llm_model"] = model_name;
     data["status_busy"] = !available;
+    data["chat"] = available && loaded ? core.llm().chat_capabilities() : json(nullptr);
     const auto configured = core.has_configured_model();
     data["model_configured"] = configured ? json(*configured) : json(nullptr);
     data["models_dir"] = get_config().models_dir;
@@ -1099,6 +1156,7 @@ void handle_model_status(const httplib::Request& /*req*/, httplib::Response& res
     if (runtime) {
         data["runtime"] = {
             {"n_ctx", runtime->n_ctx}, {"n_batch", runtime->n_batch},
+            {"max_tokens", runtime->max_tokens},
             {"n_ubatch", runtime->n_ubatch},
             {"gpu_layers_requested", runtime->gpu_layers_requested},
             {"gpu_layers_estimated", runtime->gpu_layers_estimated},
@@ -1419,17 +1477,50 @@ void handle_token_budget(const httplib::Request& req, httplib::Response& res,
     }
 
     std::vector<FileTokenInfo> files;
+    std::vector<ToolSpec> budget_tools;
     std::string tools_text;
+    if (body.contains("tools")) {
+        const auto& specs = body["tools"];
+        if (!specs.is_array() || specs.size() > 128 || std::any_of(specs.begin(), specs.end(), [](const json& item) {
+            return !item.is_object() || !item.contains("name") || !item["name"].is_string() || item["name"].get<std::string>().empty() ||
+                (item.contains("description") && !item["description"].is_string()) ||
+                (item.contains("input_schema") && !item["input_schema"].is_object() && !item["input_schema"].is_boolean());
+        })) {
+            json_error(res, 400, "tools requiere hasta 128 definiciones validas");
+            return;
+        }
+        budget_tools = parse_tools(specs);
+        tools_text = specs.dump();
+    }
 
     auto budget = TokenAccountant::instance().compute(
         core.llm(), context_max, reserved_for_reply,
         system_prompt, history, tools_text, files, full_draft);
 
     auto response = budget.to_json();
-    response["tokenizer_disponible"] = tokenizer_available && core.llm().is_loaded();
-    // Sin un tokenizer disponible de forma no bloqueante no se afirma que
-    // los adjuntos quepan; el motor comprueba el prompt completo al generar.
     response["adjuntos_exceden_contexto"] = nullptr;
+    response["tokenizer_disponible"] = tokenizer_available && core.llm().is_loaded();
+    auto chat_request = core.make_chat_request(full_draft, conv_id, false);
+    chat_request.tools = budget_tools;
+    if (body.contains("tools")) response["tools_count"] = budget_tools.size();
+    if (const int exact = tokenizer_available ? core.llm().count_chat_tokens(chat_request) : -1; exact >= 0) {
+        response["prompt_tokens_rendered"] = exact;
+        response["total_tokens_usados"] = exact;
+        response["generation_tokens_available"] = std::max<int>(0, context_max - exact);
+        response["porcentaje_usado"] = context_max > 0
+            ? 100.0 * (static_cast<double>(exact) + reserved_for_reply) / context_max : 0.0;
+        if (body.contains("attached_files")) {
+            int required = exact;
+            if (static_cast<int64_t>(required) + reserved_for_reply > context_max && !chat_request.history.empty()) {
+                chat_request.history.clear();
+                required = core.llm().count_chat_tokens(chat_request);
+            }
+            if (required >= 0) {
+                response["adjuntos_exceden_contexto"] = static_cast<int64_t>(required) + reserved_for_reply > context_max;
+            }
+        }
+    }
+
     json_ok(res, response);
 }
 
@@ -1572,13 +1663,14 @@ void handle_get_conversation(const httplib::Request& req, httplib::Response& res
 
     json msgs = json::array();
     for (const auto& m : messages) {
-        std::string content = (m.role == "assistant")
-            ? extract_final_response_text(m.content)
-            : m.content;
+        const bool structured = m.metadata == "structured_chat";
+        std::string content = m.role == "assistant" && !structured
+            ? extract_final_response_text(m.content) : m.content;
         json message = {
             {"id", m.id},
             {"role", m.role},
             {"content", content},
+            {"structured_response", structured},
             {"timestamp", m.timestamp}
         };
         if (m.role == "user" && !m.attachment_names_json.empty()) {
@@ -1740,15 +1832,19 @@ void handle_conversation_query(const httplib::Request& req, httplib::Response& r
         return;
     }
 
-    if (!result.is_error && !result.answer.empty()) {
+    if (!result.is_error && generation_finished(result.termination.end) && !result.answer.empty()) {
         const auto revision = ConversationManager::instance().add_message(
-            conv_id, "assistant", extract_final_response_text(result.answer), "", user_revision);
+            conv_id, "assistant", result.answer, "structured_chat", user_revision);
         if (revision == MESSAGE_REVISION_CONFLICT) { json_error(res, 409, "Revision de conversacion obsoleta"); return; }
         if (revision == MESSAGE_CONVERSATION_NOT_FOUND) { json_error(res, 404, "Conversacion no encontrada"); return; }
     }
 
     json data;
     data["answer"] = result.answer;
+    add_termination(data, result.termination);
+    data["reasoning"] = result.reasoning;
+    data["status"] = result.is_error ? "error" : generation_truncated(result.termination.end) ? "truncated" : "completed";
+    if (!result.error_code.empty()) data["error_code"] = result.error_code;
     data["from_cache"] = result.from_cache;
     data["time_ms"] = result.total_time_ms;
     data["conversation_id"] = conv_id;

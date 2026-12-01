@@ -1,0 +1,1 @@
+.\scripts\build-local-cuda.ps1 -Installer
